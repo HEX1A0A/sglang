@@ -1796,16 +1796,7 @@ class EngramEmbedding(nn.Module):
             rows := self._dp_column_exchange_rows(forward_batch)
         ):
             out = self._dp_column_exchange_lookup(indices, rows)
-            if self._log_first_column_exchange:
-                logger.info(
-                    "Engram %s column exchange selected for %s (%d rows/rank)",
-                    self._column_exchange_phase.capitalize(),
-                    "a graph bucket"
-                    if forward_batch.global_num_tokens_padded_cpu is None
-                    else "an eager batch",
-                    rows,
-                )
-                self._log_first_column_exchange = False
+            self._log_column_exchange(forward_batch, rows)
             return out.view(*indices.shape, self.dim)
 
         exchanges = (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL)
@@ -1875,6 +1866,30 @@ class EngramEmbedding(nn.Module):
         self, indices: torch.Tensor, rows: int
     ) -> torch.Tensor:
         """Route IDs to column owners and return BF16 rows in token order."""
+
+        def lookup(global_ids):
+            # Each received column belongs to this shard. Reuse the ID buffer.
+            values = self._dequant_device_rows(global_ids.sub_(self.row_start))
+            # Match the default BF16 SUM's signed-zero behavior.
+            return values.contiguous().add_(0.0)
+
+        chunks = self._exchange_column_rows(indices, rows, lookup)
+        return chunks.transpose(0, 1).reshape(rows, -1)
+
+    def _log_column_exchange(self, forward_batch: ForwardBatch, rows: int):
+        if self._log_first_column_exchange:
+            logger.info(
+                "Engram %s column exchange selected for %s (%d rows/rank)",
+                self._column_exchange_phase.capitalize(),
+                "a graph bucket"
+                if forward_batch.global_num_tokens_padded_cpu is None
+                else "an eager batch",
+                rows,
+            )
+            self._log_first_column_exchange = False
+
+    def _exchange_column_rows(self, indices, rows, lookup_rows):
+        """Look up global IDs on their owners; return [owner, token, payload]."""
         group = get_parallel().tp_group
         columns = self._cols_per_rank
         # Each peer receives its columns for all tokens from this requester.
@@ -1889,18 +1904,9 @@ class EngramEmbedding(nn.Module):
         group.all_to_all_single(ids_from_requesters.view(-1), ids_by_owner)
         del ids_by_owner
 
-        # The hash limits each column's IDs to its table segment. Because
-        # shard_range splits on those boundaries, every received ID is local.
-        # Reuse this private receive buffer for the shard-local IDs.
-        ids_from_requesters.sub_(self.row_start)
-        vectors_for_requesters = self._dequant_device_rows(
-            ids_from_requesters
-        ).contiguous()
+        vectors_for_requesters = lookup_rows(ids_from_requesters)
         del ids_from_requesters
 
-        # The default SUM adds positive zeros from other owners. Preserve its
-        # signed-zero behavior after the BF16 cast.
-        vectors_for_requesters.add_(0.0)
         # Exchange in the opposite direction: each owner returns only the
         # vectors it looked up, in the same order as the incoming IDs.
         vectors_from_owners = torch.empty_like(vectors_for_requesters)
@@ -1908,13 +1914,7 @@ class EngramEmbedding(nn.Module):
             vectors_from_owners.view(-1), vectors_for_requesters.view(-1)
         )
         del vectors_for_requesters
-        # [owner rank, token, column * dim] -> concatenate each token's columns.
-        width_per_owner = columns * self.dim
-        return (
-            vectors_from_owners.view(self.tp_size, rows, width_per_owner)
-            .transpose(0, 1)
-            .reshape(rows, self.tp_size * width_per_owner)
-        )
+        return vectors_from_owners.view(self.tp_size, rows, -1)
 
     def _dp_reduce_scatter_lookup(
         self, ids: torch.Tensor, sizes: list[int]

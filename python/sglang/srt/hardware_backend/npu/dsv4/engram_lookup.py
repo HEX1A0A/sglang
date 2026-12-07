@@ -67,11 +67,22 @@ def gather_engram_rows(weight, scale, ids, *, row_start: int):
 
 
 def unpack_engram_rows(packed: torch.Tensor, width: int):
-    """Recover the WKV activation [T,K] and its E8M0 group-pair scale [T,K/64,2]."""
-    tokens = packed.shape[0]
-    assert width % 64 == 0 and packed.shape == (tokens, width + width // 32)
-    values, scales = packed.split([width, width // 32], dim=1)
+    """Recover WKV's two planes from a full row or column owners' row chunks."""
+    if packed.ndim == 2:
+        packed = packed.unsqueeze(0)
+    owners, tokens, stride = packed.shape
+    shard = width // owners
+    assert width % owners == 0 and shard % 64 == 0 and stride == shard + shard // 32
+    # Each owner sends [its codes | its scales]. Join like planes across
+    # owners, in hash-column order, rather than concatenating their packets.
+    values, scales = packed.split([shard, shard // 32], dim=-1)
     return (
-        values.contiguous().view(torch.float8_e4m3fn),
-        scales.contiguous().view(torch.float8_e8m0fnu).view(tokens, width // 64, 2),
+        values.transpose(0, 1)
+        .contiguous()
+        .view(torch.float8_e4m3fn)
+        .view(tokens, width),
+        scales.transpose(0, 1)
+        .contiguous()
+        .view(torch.float8_e8m0fnu)
+        .view(tokens, width // 64, 2),
     )

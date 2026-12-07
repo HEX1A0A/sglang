@@ -23,7 +23,6 @@ def _is_packed_prefill(table, batch):
         or world_dp_gather_enabled()
         or envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
         or table.lookup != EngramLookup.ALL_REDUCE
-        or table._column_exchange_phase == "prefill"
     ):
         return False
     # Never select different payload dtypes on different ranks: a locally
@@ -80,11 +79,15 @@ def try_packed_wkv(engram, ids, batch):
             table.weight, table.scale, global_ids, row_start=table.row_start
         ).view(torch.int32)
 
-    packed = (
-        owned_rows(ids)
-        if table.tp_size == 1
-        else table._dp_global_buffer_lookup(ids, batch, lookup_rows=owned_rows)
-    )
+    if table.tp_size == 1:
+        packed = owned_rows(ids)
+    elif table._column_exchange_phase == "prefill" and (
+        rows := table._dp_column_exchange_rows(batch)
+    ):
+        packed = table._exchange_column_rows(ids, rows, owned_rows)
+        table._log_column_exchange(batch, rows)
+    else:
+        packed = table._dp_global_buffer_lookup(ids, batch, lookup_rows=owned_rows)
     if ids.shape[0] == 0:
         return wkv.weight.new_empty((0, wkv.output_size), dtype=torch.bfloat16)
     return wkv(unpack_engram_rows(packed.view(torch.uint8), width))[0]
