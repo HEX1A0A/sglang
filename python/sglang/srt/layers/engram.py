@@ -1993,6 +1993,7 @@ class EngramEmbedding(nn.Module):
         forward_batch: ForwardBatch,
         *,
         cp_shard_counts=None,
+        lookup_rows=None,
     ) -> torch.Tensor:
         """Look up every DP rank's indices in the global DP buffer and reduce them."""
         rows = get_global_dp_buffer_len()
@@ -2004,8 +2005,12 @@ class EngramEmbedding(nn.Module):
             ids_global, indices.clone(), forward_batch, cp_shard_counts=cp_shard_counts
         )
         if rows == 0:
-            return self.new_rows(indices)
-        values = self._owned_rows(ids_global).view(rows, -1)
+            return (
+                self.new_rows(indices) if lookup_rows is None else lookup_rows(indices)
+            )
+        values = (lookup_rows or self._owned_rows)(ids_global)
+        row_shape = values.shape[1:]
+        values = values.flatten(1)
         local = torch.empty(
             (indices.shape[0], values.shape[1]),
             dtype=values.dtype,
@@ -2035,7 +2040,7 @@ class EngramEmbedding(nn.Module):
                 dp_reduce_scatter_tensor(local, values)
         else:
             dp_scatter(local, self._reduce_owned_rows(values), forward_batch)
-        return local.view(*indices.shape, self.dim)
+        return local.view(indices.shape[0], *row_shape)
 
 
 def _engram_gate_fused_supported(forward_batch, x: torch.Tensor) -> bool:
@@ -2255,22 +2260,19 @@ class Engram(nn.Module):
         layer."""
         # The lookup runs first even for an idle DP-attention batch: under DP
         # attention it is a collective every rank has to join.
-        if (
-            self.embed.staged_by_scheduler
-            and forward_batch is not None
-            and forward_batch.forward_mode.is_extend_without_speculative()
-            and is_in_breakable_cuda_graph()
-        ):
-            # Every replay stages new rows, so the lookup runs between segments.
-            emb = self.embed.new_rows(hash_ids)
-            _bcg_engram_embed(self, hash_ids, cp_all_tokens, emb)
-        else:
-            emb = self.embed_rows(hash_ids, forward_batch, cp_all_tokens)
+        kv = None
+        if x.device.type == "npu" and gate_basis is None:
+            from sglang.srt.hardware_backend.npu.dsv4.engram_prefill import (
+                try_packed_wkv,
+            )
+
+            kv = try_packed_wkv(self, hash_ids, forward_batch)
+        if kv is None:
+            emb = self._embedding_for_wkv(hash_ids, forward_batch, cp_all_tokens)
+            if x.shape[0]:
+                kv, _ = self.wkv(emb.flatten(-2))
         if x.shape[0] == 0:
-            # Nothing to gate, and the MXFP8 quantize behind wkv rejects an
-            # empty M.
             return x
-        kv, _ = self.wkv(emb.flatten(-2))
         image_ids = input_ids if self.image_token_id is not None else None
         return engram_gate(
             x,
@@ -2284,6 +2286,19 @@ class Engram(nn.Module):
             gate_basis,
             forward_batch=forward_batch,
         )
+
+    def _embedding_for_wkv(self, hash_ids, forward_batch, cp_all_tokens):
+        if (
+            self.embed.staged_by_scheduler
+            and forward_batch is not None
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and is_in_breakable_cuda_graph()
+        ):
+            # Every replay stages new rows, so the lookup runs between segments.
+            emb = self.embed.new_rows(hash_ids)
+            _bcg_engram_embed(self, hash_ids, cp_all_tokens, emb)
+            return emb
+        return self.embed_rows(hash_ids, forward_batch, cp_all_tokens)
 
     def prefetch(
         self, hash_ids: torch.Tensor, forward_batch: Optional[ForwardBatch] = None
