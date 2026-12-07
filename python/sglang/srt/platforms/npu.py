@@ -84,13 +84,6 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
 
         return model_ops
 
-    def get_dsv4_paged_pool_layout(self, kvc):
-        from sglang.srt.hardware_backend.npu.dsv4.dsv4_pool_layout import (
-            NPUDSV4PagedPoolLayout,
-        )
-
-        return NPUDSV4PagedPoolLayout(kvc)
-
     def get_dispatch_key_name(self) -> str:
         return "npu"
 

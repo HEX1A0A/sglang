@@ -12,6 +12,7 @@ __all__ = [
     "uses_stage_local_draft_weights",
     "needs_fp8_byte_gather",
     "engram_signed_root",
+    "make_engram_offload_backend",
 ]
 
 
@@ -24,6 +25,21 @@ def uses_stage_local_draft_weights() -> bool:
 def needs_fp8_byte_gather() -> bool:
     # Ascend 950 implements neither FP8 indexing nor the E8M0 cast.
     return is_npu_arch35()
+
+
+def make_engram_offload_backend(layout, dim: int, layer_id: int, weight_dtype):
+    from sglang.srt.hardware_backend.npu.modules.engram_offload import (
+        NpuEngramOffloadBackend,
+    )
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+
+    if weight_dtype == torch.uint8:
+        raise ValueError("NPU Engram offload supports INT8/FP8 tables, not MXFP4")
+    if weight_dtype == torch.int8 and not is_npu_arch22():
+        # Only the arch22 mapped lookup accepts offloaded INT8 codes.
+        raise ValueError("INT8 Engram requires device-local table shards")
+    assert layout is not None, "NPU Engram offload requires the layer's EngramLayout"
+    return NpuEngramOffloadBackend(layout, dim, layer_id, weight_dtype)
 
 
 def engram_signed_root(magnitude: torch.Tensor, dot: torch.Tensor) -> torch.Tensor:

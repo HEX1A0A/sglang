@@ -12,19 +12,6 @@ if TYPE_CHECKING:
     from sglang.srt.models.deepseek_v4_mhc import HcSubLayer
 
 
-def post_torch(
-    x: torch.Tensor,
-    residual: torch.Tensor,
-    post_mix: torch.Tensor,
-    comb: torch.Tensor,
-) -> torch.Tensor:
-    """Accumulate residual mixing and the sublayer output in FP32."""
-    return (
-        torch.bmm(comb.float().transpose(1, 2), residual.float())
-        + post_mix.float().unsqueeze(-1) * x.float().unsqueeze(1)
-    ).to(x.dtype)
-
-
 def try_draft_premix(x, pre):
     # The 910 draft does not use the Triton mhc_combine kernel.
     if is_npu_arch22():
@@ -64,11 +51,9 @@ def pre_with_stats(hc: HcSubLayer, x: torch.Tensor, previous_pre):
 
 
 def post(x, residual, post_mix, comb, *, pre_from_prev):
-    if not pre_from_prev:
-        from sgl_kernel_npu.operators.hyper_conn import mhc_post_dpskv4
-
-        return mhc_post_dpskv4(x, residual, post_mix, comb)
-    if is_npu_arch35():
+    if pre_from_prev and is_npu_arch35():
         # The fused 950 ABI uses (hRes, comb, sublayer output, post).
         return torch.ops.cann_ops_transformer.mhc_post(residual, comb, x, post_mix)
-    return post_torch(x, residual, post_mix, comb)
+    from sgl_kernel_npu.operators.hyper_conn import mhc_post_dpskv4
+
+    return mhc_post_dpskv4(x, residual, post_mix, comb)
