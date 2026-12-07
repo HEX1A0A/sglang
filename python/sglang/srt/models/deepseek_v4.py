@@ -4004,20 +4004,44 @@ class MQALayer(MqaAttentionBase):
         cos4, sin4 = self._get_npu_rope_position_cache(
             forward_batch, positions, o.dtype, inverse=True
         )
-        Dsv4NpuRoPE.apply_rotary_mul_inplace(
-            o,
-            None,
-            cos4,
-            sin4,
-            qk_nope_dim=self.qk_nope_head_dim,
-        )
-        o = o.view(o.shape[0], self.n_local_groups, -1)
-        x_fp8, x_scale = torch_npu.npu_dynamic_mx_quant(
-            o, dst_type=torch.float8_e4m3fn
-        )
-        # [T, G, D/64, 2] u8 -> int16 [T, G, D/64], then MN-major for the kernel.
-        x_sf = x_scale.contiguous().view(torch.int16).squeeze(-1)
-        x_sf = x_sf.permute(1, 2, 0).contiguous().permute(2, 0, 1)
+        if (
+            envs.SGLANG_A5_PREFILL_WOA_PREP.get()
+            and self.is_dsv41
+            and 2048 <= o.shape[0] <= 32768
+            and o.shape[1:] == (64, 512)
+            and self.n_local_groups == 8
+            and self.qk_nope_head_dim == 448
+            and o.stride(-1) == 1
+            and (o.shape[0] - 1) * o.stride(0) + 63 * o.stride(1) + 511 < 2**31
+            and cos4.shape == sin4.shape == (o.shape[0], 1, 1, 64)
+            and cos4.dtype == sin4.dtype == torch.bfloat16
+            and cos4.is_contiguous()
+            and sin4.is_contiguous()
+            and not getattr(get_attn_backend(), "use_dsv41_flashmla", True)
+            and getattr(get_attn_backend().forward_metadata, "dsv41_win_floor", None)
+            is None
+            and not in_replay_tail_graph()
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.out_proj_quant import (
+                inverse_rope_mxfp8_mn_major,
+            )
+
+            # MQSMLA returned BF16. Write the input pair in WoA's actual layout;
+            # the attention and both projection GEMMs stay unchanged.
+            x_fp8, x_sf = inverse_rope_mxfp8_mn_major(
+                o, cos4, sin4, self.n_local_groups
+            )
+        else:
+            Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                o, None, cos4, sin4, qk_nope_dim=self.qk_nope_head_dim
+            )
+            o = o.view(o.shape[0], self.n_local_groups, -1)
+            x_fp8, x_scale = torch_npu.npu_dynamic_mx_quant(
+                o, dst_type=torch.float8_e4m3fn
+            )
+            # Pack two E8M0 bytes per int16, then convert to WoA's MN-major layout.
+            x_sf = x_scale.contiguous().view(torch.int16).squeeze(-1)
+            x_sf = x_sf.permute(1, 2, 0).contiguous().permute(2, 0, 1)
         t = x_fp8.shape[0]
         mid_dim = self.n_local_groups * self.o_lora_rank
         mid_fp8 = torch.empty(
