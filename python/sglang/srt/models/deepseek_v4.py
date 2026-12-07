@@ -1583,6 +1583,12 @@ class MQALayer(MqaAttentionBase):
 
         self._multi_stream_bs_limit = 128 if get_platform().is_blackwell else 64
         self._prefill_kv_stream = None
+        self._prefill_qnorm_mx = (
+            _is_npu and self.is_dsv41 and envs.SGLANG_A5_PREFILL_QNORM_MX.get()
+        )
+        self._prefill_index_qw = (
+            _is_npu and self.is_dsv41 and envs.SGLANG_A5_PREFILL_INDEX_QW.get()
+        )
         if (
             _is_npu
             and self.is_dsv41
@@ -2863,6 +2869,7 @@ class MQALayer(MqaAttentionBase):
         k_rope_out: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[_NPUTailAttentionInputs]]:
         tail_attention = None
+        prefill_index_q = None
         x_linear = x_quant if x_quant is not None else x
         use_cp = is_cp_active(forward_batch)
         if (
@@ -3136,8 +3143,30 @@ class MQALayer(MqaAttentionBase):
                 early_kv = prepare_kv(
                     self, x, qkv_a, native_mx_input, forward_batch, positions
                 )
-            q_lora = self.q_norm(q_lora)
-            q, _ = self.wq_b(q_lora)
+            qb_inputs = None
+            if (
+                (self._prefill_qnorm_mx or self._prefill_index_qw)
+                and forward_batch.forward_mode == ForwardMode.EXTEND
+                and not use_cp
+                and forward_batch.spec_info is None
+            ):
+                from sglang.srt.hardware_backend.npu.dsv4.prefill_qb import prepare_qb
+
+                qb_inputs = prepare_qb(
+                    self,
+                    q_lora,
+                    fuse_norm=self._prefill_qnorm_mx,
+                    # A graph break consumes live rows from its own context.
+                    share_index=self._prefill_index_qw
+                    and self.compress_ratio in (1, 2)
+                    and not in_replay_tail_graph()
+                    and not _low_ratio_sources_break(attn_backend, forward_batch),
+                )
+            if qb_inputs is None:
+                q_lora = self.q_norm(q_lora)
+                q, _ = self.wq_b(q_lora)
+            else:
+                q_lora, q, prefill_index_q = qb_inputs
             q = q.view(-1, self.n_local_heads, self.head_dim)
             # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
             # False) does not -- its only q norm is the q_lora one above.
@@ -3280,6 +3309,15 @@ class MQALayer(MqaAttentionBase):
         ):
             if _low_ratio_sources_break(attn_backend, forward_batch):
                 bcg_deepseek_v4_low_ratio_sources(self, x, q_lora, positions)
+            elif prefill_index_q is not None:
+                attn_backend.forward_low_ratio_sources(
+                    layer=self,
+                    x=x,
+                    q_lora=q_lora,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    index_q_b=prefill_index_q,
+                )
             else:
                 attn_backend.forward_low_ratio_sources(
                     layer=self,
