@@ -1582,6 +1582,20 @@ class MQALayer(MqaAttentionBase):
             self.alt_streams_indexer = None
 
         self._multi_stream_bs_limit = 128 if get_platform().is_blackwell else 64
+        self._prefill_kv_stream = None
+        if (
+            _is_npu
+            and self.is_dsv41
+            and self.use_npu_arch35_mxfp8_wo_a
+            and self.n_local_heads == 64
+            and self.head_dim == 512
+            and envs.SGLANG_A5_PREFILL_QKV_OVERLAP.get()
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.prefill_kv_stream import kv_stream
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+            if is_npu_arch35():
+                self._prefill_kv_stream = kv_stream(torch.npu.current_device())
 
         self.compressor = None
         self.indexer = None
@@ -3093,6 +3107,35 @@ class MQALayer(MqaAttentionBase):
             elif not (unified and fuse_verify and not fuse_verify_fp8):
                 kv = None
         elif _is_npu:
+            early_kv = None
+            if (
+                self._prefill_kv_stream is not None
+                and x.shape[0] >= 1024
+                and x.dtype == torch.bfloat16
+                and not use_cp
+                and not in_replay_tail_graph()
+                and forward_batch.forward_mode.is_extend_without_speculative()
+                and getattr(attn_backend, "use_dsv41_flashmla", None) is False
+                and getattr(attn_backend.forward_metadata, "dsv41_win_floor", None)
+                is None
+                and not torch.nn.modules.module._global_forward_hooks
+                and not torch.nn.modules.module._global_forward_pre_hooks
+                and not any(
+                    mod._forward_hooks or mod._forward_pre_hooks
+                    for mod in (self.q_norm, self.kv_norm, self.wq_b)
+                )
+                and (
+                    qkv_a is not None
+                    or not (self.wkv._forward_hooks or self.wkv._forward_pre_hooks)
+                )
+            ):
+                from sglang.srt.hardware_backend.npu.dsv4.prefill_kv_stream import (
+                    prepare_kv,
+                )
+
+                early_kv = prepare_kv(
+                    self, x, qkv_a, native_mx_input, forward_batch, positions
+                )
             q_lora = self.q_norm(q_lora)
             q, _ = self.wq_b(q_lora)
             q = q.view(-1, self.n_local_heads, self.head_dim)
@@ -3101,7 +3144,9 @@ class MQALayer(MqaAttentionBase):
             if self.q_head_norm:
                 q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
 
-            if qkv_a is not None:
+            if early_kv is not None:
+                kv, cos4, sin4 = early_kv
+            elif qkv_a is not None:
                 kv = qkv_a[..., self.q_lora_rank :]
             elif native_mx_input is not None:
                 kv = self._project_native_mx_activation(self.wkv, native_mx_input)
@@ -3114,18 +3159,22 @@ class MQALayer(MqaAttentionBase):
                     reported.add(x.shape[0])
             else:
                 kv, _ = self.wkv(x)
-            kv = self.kv_norm(kv)
-
-            cos4, sin4 = self._get_npu_rope_position_cache(
-                forward_batch, positions, q.dtype, inverse=False
-            )
+            if early_kv is None:
+                kv = self.kv_norm(kv)
+                cos4, sin4 = self._get_npu_rope_position_cache(
+                    forward_batch, positions, q.dtype, inverse=False
+                )
             Dsv4NpuRoPE.apply_rotary_mul_inplace(
                 q,
-                kv.unsqueeze(1),
+                None if early_kv is not None else kv.unsqueeze(1),
                 cos4,
                 sin4,
                 qk_nope_dim=self.qk_nope_head_dim,
             )
+            if early_kv is not None:
+                # Publish to the cache on the same stream and in the same order
+                # as baseline. No event or data escapes this graph segment.
+                torch.npu.current_stream(x.device).wait_stream(self._prefill_kv_stream)
             kv_for_cache = kv
             if use_cp:
                 kv_for_cache = cp_gather_full_sequence_states(
