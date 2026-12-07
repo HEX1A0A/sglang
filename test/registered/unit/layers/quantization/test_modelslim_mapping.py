@@ -139,6 +139,24 @@ class TestModelSlimMapping(CustomTestCase):
                                 10.0 if grouped_fused else eager_limit,
                             )
 
+    def test_clipped_swiglu_quant_preserves_pre_silu_limit(self):
+        from sglang.srt.hardware_backend.npu.moe.activation import _clipped_swiglu_quant
+
+        # A post-SiLU clamp would produce 1.0, not SiLU(1), for the first gate.
+        # The second row is padding with uninitialized expert output.
+        x = torch.tensor([[4.0, 0.0, 2.0, 1.0], [float("nan")] * 4])
+        quant, scales = _clipped_swiglu_quant(x, 1.0, group_list=torch.tensor([1]))
+        torch.testing.assert_close(
+            quant, torch.tensor([[127, 0], [0, 0]], dtype=torch.int8)
+        )
+        expected_scale = torch.sigmoid(torch.tensor(1.0)) / 127
+        torch.testing.assert_close(
+            scales,
+            torch.stack([expected_scale, torch.tensor(1e-30)]),
+            atol=0,
+            rtol=1e-6,
+        )
+
     def make_linear(self, config, prefix, output_size=6):
         """Build a small CPU layer with input width 4."""
         with torch.device("cpu"):
@@ -184,6 +202,13 @@ class TestModelSlimMapping(CustomTestCase):
                     cfg.get_engram_table_dtype(1, 8, 96, native)
                 with self.assertRaisesRegex(ValueError, "MXFP4"):
                     cfg.get_engram_table_dtype(1, 8, 64, torch.uint8)
+
+                # Two scales cannot cover 65 values in complete blocks of 32.
+                with (
+                    patch.dict(table, weight_shape=[8, 65]),
+                    self.assertRaisesRegex(ValueError, "divisible"),
+                ):
+                    cfg.get_engram_table_dtype(1, 8, 65, native)
 
     def test_split_int8_wqkv_requires_separate_projections(self):
         prefix = "model.layers.0.self_attn."

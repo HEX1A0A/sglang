@@ -19,6 +19,10 @@ def table_dtype(
         return default
     if default == torch.uint8:
         raise ValueError("INT8 Engram storage cannot also use MXFP4 tables")
+    if dim % FP8_BLOCK_SIZE:
+        raise ValueError(
+            f"INT8 Engram width {dim} must be divisible by {FP8_BLOCK_SIZE}"
+        )
     expected = {
         "format": "int8_sym",
         "weight_dtype": "I8",
