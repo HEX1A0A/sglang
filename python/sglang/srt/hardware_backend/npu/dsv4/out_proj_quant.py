@@ -103,7 +103,8 @@ def inverse_rope_mxfp8_mn_major(
         device=x.device,
         dtype=torch.int16,
     )
-    tile_m = 16
+    # A 16-row tile exceeded the Ascend 950 UB budget during BiSheng lowering.
+    tile_m = 8
     _dsv41_inverse_rope_mxfp8_mn_major[(triton.cdiv(tokens, tile_m), heads)](
         x,
         cos,
