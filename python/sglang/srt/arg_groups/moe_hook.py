@@ -390,6 +390,10 @@ def validate_ascend_ops_config(view: Any) -> dict:
         raise ValueError(
             f"Invalid --moe-ascend-ops-config for ascend_ops MoE backend: {exc}"
         ) from exc
+    if envs.SGLANG_DSV4_NPU_BF16.get() and parsed_moe_ascend_ops_config.uses_fused_op:
+        raise ValueError(
+            "Ascend 950 fused_op requires quantized experts. Use allgather or alltoallv with low_latency for BF16."
+        )
     logger.info(
         "ascend_ops MoE backend enabled for main=%s, draft=%s with "
         "prefill=%s, decode=%s, low_latency comm_alg dispatch=%r combine=%r.",

@@ -4,8 +4,10 @@ from typing import TYPE_CHECKING
 
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     NPUDSV4KVLayout,
+    pa_nd_num_pages,
 )
 from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
+from sglang.srt.runtime_context import get_schedule
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
@@ -26,7 +28,10 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
         self._is_v41 = any(
             ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS for ratio in model_ratios
         )
-        v4_layout = NPUDSV4KVLayout.V4_FP8 if arch35 else NPUDSV4KVLayout.V4_BF16
+        v4_layout = NPUDSV4KVLayout.for_v4(arch35)
+        self._v4_full_bf16 = (
+            not self._is_v41 and v4_layout is NPUDSV4KVLayout.V4_FULL_BF16
+        )
         self._npu_kv_row_bytes: dict[int, int] = {}
         for ratio in dict.fromkeys((0, *stage_ratios)):
             layout = v4_layout
@@ -60,9 +65,25 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
         )
 
         padding_bytes = 0
-        if self._is_v41 or self.swa_cap_tokens is None:
+        if self._is_v41 or self._v4_full_bf16 or self.swa_cap_tokens is None:
             swa_layers = self.num_swa_layers + self._npu_dspark_draft_layers
             padding_bytes = self.page_size * self.kv_bytes * swa_layers
+
+        if self._v4_full_bf16:
+            # C4 KV and index K each reserve a native page. C128 uses its
+            # independent kernel page size and can end in a partial page.
+            if self.num_layers(4):
+                c4_page = self.page_size // 4
+                padding_bytes += (
+                    c4_page
+                    * (self.kv_bytes + self.indexer_bytes_per_token)
+                    * self.num_layers(4)
+                )
+            if self.num_layers(128):
+                page = get_schedule().c128_page_size
+                size = full_tokens // 128
+                extra = pa_nd_num_pages(size, page) * page - size
+                padding_bytes += extra * self.kv_bytes * self.num_layers(128)
 
         if self._is_v41:
             for ratio in (1, 2):

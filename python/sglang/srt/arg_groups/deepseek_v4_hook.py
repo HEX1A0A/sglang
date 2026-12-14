@@ -133,6 +133,25 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
     """Apply DeepSeek V4 environment defaults, request limits, and validation."""
     cfg = resolving_view(server_args)
 
+    if envs.SGLANG_DSV4_NPU_BF16.get():
+        if cfg.device != "npu":
+            raise ValueError("SGLANG_DSV4_NPU_BF16 requires --device npu")
+        if cfg.enable_dsa_cache_layer_split:
+            raise ValueError(
+                "DeepSeek-V4 BF16 does not use the packed layer-split cache"
+            )
+        if cfg.kv_cache_dtype not in ("auto", "bfloat16", "bf16"):
+            raise ValueError("DeepSeek-V4 BF16 requires --kv-cache-dtype bfloat16")
+        if envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get() or (
+            envs.SGLANG_DSV4_COMPRESS_STATE_DTYPE.get().strip().lower()
+            not in ("float32", "fp32")
+        ):
+            raise ValueError("The Ascend V4 compressor requires its FP32 state buffers")
+        if envs.SGLANG_DSV4_FP4_DEQUANT.get() or (
+            envs.SGLANG_DSV4_FP4_EXPERTS.is_set() and envs.SGLANG_DSV4_FP4_EXPERTS.get()
+        ):
+            raise ValueError("Disable FP4 experts and FP4 dequantization for BF16")
+
     # FlashMLA sparse prefill (SGLANG_OPT_FLASHMLA_SPARSE_PREFILL, default on)
     # currently returns incorrect output for DeepSeek-V4-Flash on ROCm/HIP
     # (MI355X), which breaks the disaggregation nightly. Keep the previous

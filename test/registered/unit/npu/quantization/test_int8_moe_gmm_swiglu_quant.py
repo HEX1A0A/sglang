@@ -319,7 +319,43 @@ class TestInt8MoEFusion(unittest.TestCase):
         self.w13.apply.assert_not_called()
         self.w2.apply.assert_not_called()
 
+    def test_bf16_experts_clip_before_silu_across_transports(self):
+        unquant = moe_methods.NPUUnquantMoEMethod
+        self.config.layer.w13_kernel = unquant.__new__(unquant)
+        self.config.layer.w2_kernel = unquant.__new__(unquant)
+        gate_up = torch.tensor([[12, 2, -15, -15, 13, 1]], dtype=torch.bfloat16)
+        self.config.layer.w13_kernel.apply = Mock(return_value=gate_up)
+        self.config.layer.w2_kernel.apply = Mock()
+        runner_input = ascend.AscendRunnerInput(
+            torch.ones(1, 3, dtype=torch.bfloat16), None, torch.tensor([0, 1]), 1
+        )
+        for backend in (
+            MoeA2ABackend.NONE,
+            MoeA2ABackend.ASCEND_OPS,
+            MoeA2ABackend.DEEPEP,
+        ):
+            # At the V4 limit, SiLU(10) rounds to 10 in BF16. A smaller
+            # limit also distinguishes clipping before and after SiLU.
+            for limit in (10.0, 2.0):
+                with (
+                    self.subTest(backend=backend, limit=limit),
+                    patch.object(ascend, "is_npu_arch35", return_value=True),
+                    patch.object(ascend, "get_moe_a2a_backend", return_value=backend),
+                ):
+                    self.config.swiglu_limit = limit
+                    runner = ascend.AscendRunnerCore(self.config)
+                    runner.run(runner_input, self.info, {})
+                    args, kwargs = self.config.layer.w2_kernel.apply.call_args
+                    self.assertIsNone(kwargs["pertoken_scale"])
+                    expected = (
+                        torch.nn.functional.silu(torch.tensor([[limit, 2.0, -15.0]]))
+                        * torch.tensor([[-limit, limit, 1.0]])
+                    ).bfloat16()
+                    torch.testing.assert_close(args[1], expected, rtol=0, atol=0)
+        self.loader.assert_not_called()
+
     def test_bf16_experts_keep_separate_activation_with_flag_enabled(self):
+        self.config.swiglu_limit = None
         unquant = moe_methods.NPUUnquantMoEMethod
         self.config.layer.w13_kernel = unquant.__new__(unquant)
         self.config.layer.w2_kernel = unquant.__new__(unquant)

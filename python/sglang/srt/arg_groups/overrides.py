@@ -1141,11 +1141,11 @@ def _deepseek_v4_kv_cache_dtype(view: Any) -> dict:
         return {}
 
     kv_cache_dtype = view.kv_cache_dtype
-    if kv_cache_dtype == "auto":
-        kv_cache_dtype = "fp8_e4m3"
-        logger.warning(f"Setting KV cache dtype to {kv_cache_dtype} for {model_arch}.")
     if view.device == "npu":
         kv_cache_dtype = "bfloat16"
+    elif kv_cache_dtype == "auto":
+        kv_cache_dtype = "fp8_e4m3"
+        logger.warning(f"Setting KV cache dtype to {kv_cache_dtype} for {model_arch}.")
     assert kv_cache_dtype in [
         "fp8_e4m3",
         "bfloat16",

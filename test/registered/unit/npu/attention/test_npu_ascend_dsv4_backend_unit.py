@@ -199,6 +199,41 @@ class TestPrepareDsv4CpMetadata(CustomTestCase):
         self.assertFalse(hasattr(backend.forward_metadata, "dsv4_cp_full_fields"))
 
 
+class TestBF16Backend(CustomTestCase):
+    def test_native_metadata_and_packed_mla_are_bypassed(self):
+        backend = object.__new__(DeepseekV4AscendAttnBackend)
+        backend._full_bf16 = True
+        backend._dsv4_has_low_ratio = False
+        backend._dsv4_sliding_window_size = 2
+        backend.forward_metadata = fm = _forward_metadata()
+        fm.actual_seq_lengths_q_pa = torch.tensor([0, 1], dtype=torch.int32)
+        fm.actual_seq_lengths_kv = torch.tensor([128], dtype=torch.int32)
+        fm.swa_page_table = fm.c4_page_table = fm.c128_page_table = torch.tensor([[0]])
+        fm.c4_topk_indices = torch.tensor([[0, -1]], dtype=torch.int32)
+        backend.token_to_kv_pool = SimpleNamespace(
+            get_swa_buffer=lambda _: torch.ones(1, 128, 1, 4, dtype=torch.bfloat16),
+            get_compress_buffer=lambda *_: torch.full(
+                (1, 32, 1, 4), 6, dtype=torch.bfloat16
+            ),
+        )
+        with patch.object(dsv4, "_sparse_attn_ops", side_effect=AssertionError):
+            self.assertEqual(
+                backend._compute_kernel_metadata(SimpleNamespace(batch_size=1)), {}
+            )
+            q = torch.zeros(1, 1, 4, dtype=torch.bfloat16)
+            for ratio, value in ((0, 1), (4, 8 / 3), (128, 8 / 3)):
+                result = backend.forward(
+                    q,
+                    None,
+                    None,
+                    SimpleNamespace(layer_id=0, scaling=0.5),
+                    SimpleNamespace(forward_mode=ForwardMode.DECODE),
+                    compress_ratio=ratio,
+                    save_kv_cache=False,
+                )
+                torch.testing.assert_close(result, torch.full_like(q, value))
+
+
 class TestForwardSwa(CustomTestCase):
     def test_runs_sparse_attention_on_the_swa_buffer(self):
         backend = _cp_backend()
@@ -1042,6 +1077,14 @@ class TestGetNpuIndexerQStream(CustomTestCase):
 
 
 class TestEnsureNpuC4Indexer(CustomTestCase):
+    def test_arch35_bf16_keeps_index_k_unquantized(self):
+        backend = _c4_backend(_full_bf16=True)
+        indexer = SimpleNamespace(
+            compressor=SimpleNamespace(), hadamard_matrix=torch.eye(4)
+        )
+        backend._ensure_npu_c4_indexer(indexer, torch.device("cpu"))
+        self.assertEqual(indexer.compressor.li_kv_dtype, "bf16")
+
     def test_arch35_sets_float8_and_registers_hadamard(self):
         backend = _c4_backend()
         indexer = SimpleNamespace(
@@ -1279,43 +1322,37 @@ class TestForwardIndexer(CustomTestCase):
         backend._forward_npu_fused.assert_called_once()
 
     def _bf16_setup(self, mode):
-        backend = _c4_backend()
-        _metadata(backend).c4_page_table = torch.zeros(1, 4, dtype=torch.int32)
+        backend = _c4_backend(_full_bf16=True)
+        fm = _metadata(backend)
+        fm.c4_page_table = torch.tensor([[0]], dtype=torch.int32)
+        fm.actual_seq_lengths_kv = torch.tensor([8], dtype=torch.int32)
+        fm.actual_seq_lengths_q_pa = torch.tensor(
+            [0, 8 if mode == ForwardMode.EXTEND else 1], dtype=torch.int32
+        )
         backend.token_to_kv_pool = MagicMock()
-        # kv_indices selects two compressed rows per request.
-        backend.token_to_kv_pool.get_compress_buffer.return_value = torch.zeros(2, 1, 4)
+        backend.token_to_kv_pool.get_compress_buffer.return_value = (
+            torch.arange(4, dtype=torch.bfloat16).view(1, 4, 1, 1).expand(1, 4, 1, 4)
+        )
         return backend
 
     def test_bf16_prefill_topk(self):
         backend = self._bf16_setup(ForwardMode.EXTEND)
-        q = torch.randn(8, 2, 4)
-        weights = torch.randn(8, 2)
-        fb = _fb(
-            seq_lens_cpu=[8],
-            seq_lens=torch.tensor([8], dtype=torch.int32),
-            forward_mode=ForwardMode.EXTEND,
-        )
-        with patch.object(
-            dsv4, "get_parallel", return_value=SimpleNamespace(attn_tp_size=1)
-        ):
-            out = backend._forward_indexer(self._indexer("bf16"), q, q, weights, fb)
-        self.assertEqual(out.shape, (8, 2))
+        q = torch.ones(8, 2, 4, dtype=torch.bfloat16)
+        weights = torch.ones(8, 2, dtype=q.dtype)
+        fb = _fb(forward_mode=ForwardMode.EXTEND)
+        out = backend._forward_indexer(self._indexer("bf16"), q, q, weights, fb)
+        self.assertEqual(out.tolist(), [[-1, -1]] * 3 + [[0, -1]] * 4 + [[1, 0]])
         self.assertEqual(out.dtype, torch.int32)
+        _pool(backend).get_compress_dequant_scale_buffer.assert_not_called()
 
     def test_bf16_decode_topk(self):
         backend = self._bf16_setup(ForwardMode.DECODE)
-        q = torch.randn(1, 2, 4)
-        weights = torch.randn(1, 2)
-        fb = _fb(
-            seq_lens_cpu=[8],
-            seq_lens=torch.tensor([8], dtype=torch.int32),
-            forward_mode=ForwardMode.DECODE,
-        )
-        with patch.object(
-            dsv4, "get_parallel", return_value=SimpleNamespace(attn_tp_size=1)
-        ):
-            out = backend._forward_indexer(self._indexer("bf16"), q, q, weights, fb)
-        self.assertEqual(out.shape, (1, 2))
+        q = torch.ones(1, 2, 4, dtype=torch.bfloat16)
+        weights = torch.ones(1, 2, dtype=q.dtype)
+        fb = _fb(forward_mode=ForwardMode.DECODE)
+        out = backend._forward_indexer(self._indexer("bf16"), q, q, weights, fb)
+        self.assertEqual(out.tolist(), [[1, 0]])
+        _pool(backend).get_compress_dequant_scale_buffer.assert_not_called()
 
 
 class TestForwardNpuFused(CustomTestCase):
@@ -2127,6 +2164,26 @@ class TestCompressorEpilogNpu(CustomTestCase):
             _fb(forward_mode=ForwardMode.EXTEND),
         )
         _pool(backend).set_compress_buffer.assert_called_once()
+
+    def test_bf16_epilog_keeps_live_zero_and_skips_padding(self):
+        backend = self._comp_backend(_full_bf16=True)
+        fm = _fm(backend)
+        fm.c4_loc = torch.tensor([0, 8, 0], dtype=torch.int32)
+        fm.start_pos = torch.tensor([3, 6, 5], dtype=torch.int32)
+        fm.seqused = torch.tensor([1, 3, 1], dtype=torch.int32)
+        kv = torch.randn(3, 8, dtype=torch.bfloat16)
+        with patch.object(dsv4.npu_cache_ops, "indexer_quant_cache") as quantize:
+            backend._compressor_epilog_npu(
+                self._comp(is_in_indexer=True),
+                kv,
+                _fb(forward_mode=ForwardMode.EXTEND),
+            )
+        quantize.assert_not_called()
+        args = _pool(backend).set_compress_buffer.call_args.args
+        self.assertEqual(args[1].tolist(), [0, 8, -1])
+        self.assertIs(args[2], kv)
+        self.assertIsNone(args[3])
+        self.assertTrue(args[4])
 
     def test_int8_quantizes(self):
         backend = self._comp_backend()

@@ -1104,7 +1104,14 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         params_dict = dict(self.named_parameters())
         loaded_params = set()
 
-        weights = _dequant_fp8_wo_a_streaming(weights)
+        if _is_npu and envs.SGLANG_DSV4_NPU_BF16.get():
+            from sglang.srt.hardware_backend.npu.dsv4.bf16_weights import (
+                checked_bf16_weights,
+            )
+
+            weights = checked_bf16_weights(weights, is_nextn=True)
+        else:
+            weights = _dequant_fp8_wo_a_streaming(weights)
         n_routed_experts = _dspark_stage_config(self.config).n_routed_experts
 
         stacked_params_mapping = DEEPSEEK_V4_STACKED_PARAMS_MAPPING

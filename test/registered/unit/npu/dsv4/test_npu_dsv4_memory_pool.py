@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import torch
 
 import sglang.srt.hf_transformers  # noqa: F401
+from sglang.srt.environ import envs
 from sglang.test.ascend.test_ascend_utils import maybe_stub_modules
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -30,6 +31,7 @@ maybe_stub_modules(
 
 from sglang.srt.hardware_backend.npu.dsv4 import (  # noqa: E402
     dsv4_memory_pool as pool_mod,
+    dsv4_pool_configurator as config_mod,
 )
 from sglang.srt.hardware_backend.npu.dsv4 import dsv4_rope  # noqa: E402
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (  # noqa: E402
@@ -205,12 +207,36 @@ class TestNPUIndexerPool(CustomTestCase):
         return cls(**kwargs, kernel_page_size=128)
 
     def test_arch35_fp8_rows(self):
-        with patch.object(pool_mod, "is_npu_arch35", return_value=True):
+        with (
+            patch.object(pool_mod, "is_npu_arch35", return_value=True),
+            envs.SGLANG_DSV4_NPU_BF16.override(False),
+        ):
             pool = self._make()
         self.assertIsNone(pool.index_k_with_scale_buffer)
         self.assertEqual(pool.index_k_buffer[0].dtype, torch.float8_e4m3fn)
         self.assertEqual(pool.index_scale_buffer[0].dtype, torch.float32)
         self.assertEqual(pool.index_k_buffer[0].shape, (1, 128, 1, 128))
+
+    def test_arch35_bf16_index_has_no_scales(self):
+        with (
+            patch.object(pool_mod, "is_npu_arch35", return_value=True),
+            envs.SGLANG_DSV4_NPU_BF16.override(True),
+        ):
+            pool = self._make(use_fp4_indexer=True)
+            v41 = self._make(DSV41NPUIndexerPool, use_fp4_indexer=True)
+        self.assertEqual(v41.get_index_k(0).dtype, torch.uint8)
+        self.assertFalse(pool.use_fp4_indexer)
+        self.assertEqual(pool.get_index_k(0).dtype, torch.bfloat16)
+        self.assertEqual(pool.index_scale_buffer, [])
+        self.assertIsNone(pool.indexer_buffer_info().scale)
+        self.assertEqual(pool.get_bytes_per_token(), 256)
+        self.assertEqual(len(pool.contiguous_page_row_buffers()), pool.layer_num)
+        with self.assertRaisesRegex(ValueError, "no scale buffer"):
+            pool.get_index_scale(0)
+        with self.assertRaisesRegex(ValueError, "does not accept scales"):
+            pool.set_index_k_scale(
+                0, torch.tensor([0]), torch.ones(1, 128), torch.ones(1)
+            )
 
     def test_pre_arch35_int8_rows(self):
         with patch.object(pool_mod, "is_npu_arch35", return_value=False):
@@ -347,6 +373,126 @@ def _layer_item(ratio, pool=None):
     return SimpleNamespace(
         compress_ratio=ratio, compress_layer_id=0, compress_kv_pool=pool
     )
+
+
+class TestArch35V4BF16(CustomTestCase):
+    def test_rejects_invalid_row_width_or_count(self):
+        buf = torch.zeros((2, 32, 1, 128), dtype=torch.bfloat16)
+        for shape in ((1, 128), (2, 64), (4, 64)):
+            with (
+                self.subTest(shape=shape),
+                self.assertRaisesRegex(ValueError, "per slot"),
+            ):
+                pool_mod._write_v4_bf16_rows(
+                    buf, torch.tensor([0, 1]), torch.zeros(shape)
+                )
+
+    def test_layout_and_pool_writes(self):
+        pool = _make_pool(compression_ratios=[0, 4, 128], qk_nope_head_dim=448)
+        with (
+            patch.object(pool_mod, "is_npu_arch35", return_value=True),
+            envs.SGLANG_DSV4_NPU_BF16.override(True),
+        ):
+            for ratio in (0, 4, 128):
+                layout = (
+                    pool.compressed_kv_layout(ratio)
+                    if ratio
+                    else pool._window_kv_layout()
+                )
+                self.assertIs(layout, NPUDSV4KVLayout.V4_FULL_BF16)
+                kv = pool._make_kv_pool(
+                    size=8192 // (ratio or 1),
+                    page_size=128 // (ratio or 1),
+                    dtype=torch.bfloat16,
+                    layer_num=1,
+                    device="cpu",
+                    enable_memory_saver=False,
+                    global_page_size=128,
+                    kv_layout=layout,
+                )
+                self.assertEqual(kv.get_bytes_per_token(), 1024)
+                self.assertEqual(kv.kernel_page_size, 128 if ratio == 0 else 32)
+                if ratio:
+                    pool.layer_mapping[ratio] = _layer_item(ratio, kv)
+                else:
+                    pool.swa_kv_pool = kv
+            indexer = NPUDeepSeekV4IndexerPool(
+                size=2048,
+                page_size=32,
+                kernel_page_size=32,
+                dtype=torch.bfloat16,
+                index_head_dim=128,
+                layer_num=1,
+                device="cpu",
+                enable_memory_saver=False,
+                use_fp4_indexer=False,
+            )
+        pool._indexer_pool.return_value = indexer
+        pool.c4_kv_pool = pool.layer_mapping[4].compress_kv_pool
+        pool.sources_by_ratio = {4: [4]}
+        self.assertEqual(pool.get_kv_layer_ids(), [4, 4])
+        self.assertEqual(pool.get_contiguous_buf_infos()[2], [32 * 1024, 32 * 256])
+        for ratio, is_index in ((0, False), (4, False), (128, False), (4, True)):
+            with self.subTest(ratio=ratio, index=is_index):
+                dim = 128 if is_index else 512
+                values = torch.randn(4, dim, dtype=torch.bfloat16)
+                slots = torch.tensor([-1, 0, 33, -1], dtype=torch.int32)
+                if ratio:
+                    pool.set_compress_buffer(ratio, slots, values, None, is_index)
+                    buf = pool.get_compress_buffer(ratio, is_index)
+                else:
+                    pool.set_swa_buffer(0, slots, values.unsqueeze(1))
+                    buf = pool.get_swa_buffer(0)
+                self.assertEqual(buf.dtype, torch.bfloat16)
+                self.assertEqual(buf.shape[-2:], (1, dim))
+                flat = buf.view(-1, dim)
+                self.assertTrue(torch.equal(flat[[0, 33]], values[1:3]))
+                self.assertTrue(torch.all(flat[-1] == 0))
+                expected = buf.clone()
+                for n in (0, 4):
+                    pool_mod._write_v4_bf16_rows(buf, slots[:n].fill_(-1), values[:n])
+                    self.assertTrue(torch.equal(buf, expected))
+
+    def test_bf16_pool_budget(self):
+        kvc = SimpleNamespace(
+            model_config=SimpleNamespace(
+                compress_ratios=[0, 4, 128],
+                qk_nope_head_dim=448,
+                qk_rope_head_dim=64,
+                index_head_dim=128,
+            ),
+            layer_info=SimpleNamespace(start_layer=0, end_layer=3),
+        )
+        with (
+            envs.SGLANG_DSV4_NPU_BF16.override(True),
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.is_npu_arch35", return_value=True
+            ),
+            patch.object(
+                config_mod.DSV4PoolConfigurator, "__init__", return_value=None
+            ) as init,
+        ):
+            budget = config_mod.DSV4NPUPoolConfigurator(kvc)
+        init.assert_called_once_with(kvc, row_bytes=(1024, 256))
+        budget.kv_bytes, budget.indexer_bytes_per_token = init.call_args.kwargs[
+            "row_bytes"
+        ]
+        budget.c4_shrink_factor = 1
+        budget.page_size = 128
+        budget.num_layers_total = 3
+        budget.swa_cap_tokens = 512
+        budget.stage_owner_layers = {4: [1], 128: [2]}
+        budget._spec_infl = 1
+        self.assertEqual(budget._compressed_bytes_per_full_token(4), 320)
+        self.assertEqual(budget._compressed_bytes_per_full_token(128), 8)
+        with patch.object(
+            config_mod, "get_schedule", return_value=SimpleNamespace(c128_page_size=32)
+        ):
+            # 33 C128 slots require 2 pages of 32, leaving 31 extra rows.
+            self.assertEqual(
+                budget._get_low_ratio_kv_padding_bytes(128 * 33),
+                3 * 128 * 1024 + 32 * (1024 + 256) + 31 * 1024,
+            )
 
 
 class TestInitValidation(CustomTestCase):

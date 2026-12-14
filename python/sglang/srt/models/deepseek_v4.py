@@ -1258,7 +1258,7 @@ class MqaAttentionBase(nn.Module):
         return ok and not use_flashinfer_bi_quantizers(self.wo_b.weight.device)
 
     def _kernel_num_heads(self, num_tokens: int) -> int:
-        if self.attn_tp_size == 1:
+        if self.attn_tp_size == 1 or (_is_npu and envs.SGLANG_DSV4_NPU_BF16.get()):
             return self.n_local_heads
 
         if _is_npu and self.is_dsv41:
@@ -4185,7 +4185,8 @@ class DeepseekV4Model(nn.Module):
         hc_scale: torch.Tensor,
         hc_base: torch.Tensor,
     ):
-        if x.numel() > 0:
+        # Keep the A5 reference path on the FP32 PyTorch reduction below.
+        if x.numel() > 0 and not (_is_npu and envs.SGLANG_DSV4_NPU_BF16.get()):
             if _is_xpu:
                 return get_mhc_ops().fused_hc_head(
                     x.contiguous(),
@@ -5714,7 +5715,14 @@ class DeepseekV4ForCausalLM(
         # Must mirror MQALayer.__init__'s `quantize_wo_a`: dequantizing wo_a here
         # while the layer allocated an FP8 parameter (or vice versa) fails the
         # weight loader's dtype check.
-        if not (self.wo_a_fp8 or self.use_npu_arch35_mxfp8_wo_a):
+        if _is_npu and envs.SGLANG_DSV4_NPU_BF16.get():
+            from sglang.srt.hardware_backend.npu.dsv4.bf16_weights import (
+                checked_bf16_weights,
+            )
+
+            # Unquantized wo_a has no scale partner. Stream it directly.
+            weights = checked_bf16_weights(weights, is_nextn=is_nextn)
+        elif not (self.wo_a_fp8 or self.use_npu_arch35_mxfp8_wo_a):
             weights = _prepare_deepseek_v4_weights(weights, self.quant_config)
 
         stacked_params_mapping = DEEPSEEK_V4_STACKED_PARAMS_MAPPING

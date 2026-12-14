@@ -233,6 +233,42 @@ class TestTopKRoutingInputs(CustomTestCase):
                 output = router(self.hidden, self.logits, torch.arange(4))
         self.assertEqual(output.topk_ids.tolist(), [[2, 0], [0, 3], [-1, -1], [-1, -1]])
 
+    def test_npu_hash_router_skips_cuda_kernel_and_zeroes_padding(self):
+        from sglang.srt.models import deepseek_v2
+
+        config = SimpleNamespace(
+            n_routed_experts=4, hidden_size=2, topk_method="noaux_tc", router_fp32=True
+        )
+        hidden = self.hidden.bfloat16()
+        # The first two router logits would tie if rounded to BF16 before scoring.
+        with (
+            patch.object(deepseek_v2, "_is_cpu", False),
+            patch.object(torch, "get_default_dtype", return_value=torch.bfloat16),
+            torch.no_grad(),
+        ):
+            gate = deepseek_v2.MoEGate(
+                config, quant_config=None, is_hash_moe=True, is_deepseek_v4=True
+            )
+            gate.weight.copy_(torch.tensor([[1, 0], [1, 1 / 512], [2, 1], [0, 1]]))
+            logits = gate(hidden)
+        self.assertEqual(logits.dtype, torch.float32)
+        self.assertGreater(logits[0, 1], logits[0, 0])
+        router = HashTopK(2, 4, vocab_size=4, layer_id=0)
+        with (
+            patch("sglang.srt.layers.moe.hash_topk._is_npu", True),
+            envs.SGLANG_OPT_USE_FUSED_HASH_TOPK.override(True),
+            forward_context(
+                ForwardContext(attn_backend=object()), forward_batch=_batch(2)
+            ),
+        ):
+            output = router(hidden, logits, torch.arange(4))
+        self.assertEqual(output.topk_ids[:2].tolist(), [[2, 0], [0, 3]])
+        scores = torch.nn.functional.softplus(logits[:2]).sqrt()
+        selected = scores.gather(1, torch.tensor([[0, 1], [1, 2]]))
+        expected = selected / selected.sum(dim=1, keepdim=True)
+        torch.testing.assert_close(output.topk_weights[:2], expected)
+        torch.testing.assert_close(output.topk_weights[2:], torch.zeros(2, 2))
+
     def test_vision_router_maps_routed_columns_and_masks_shared_rows_last(self):
         router = self._router(
             num_fused_shared_experts=1,

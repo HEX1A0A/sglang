@@ -753,6 +753,11 @@ class CompressorAscendBackendMixin:
     ) -> None:
         kv_scale: Optional[torch.Tensor] = None
         li_kv_dtype = getattr(compressor, "li_kv_dtype", "bf16")
+        full_bf16 = getattr(self, "_full_bf16", False)
+        # Under CP the full-sequence compressor can run before the local
+        # indexer has initialized its dtype on this rank.
+        if full_bf16:
+            li_kv_dtype = "bf16"
         # A5 quantizes and scatters in one fused kernel, so the dequant scale is
         # produced inside indexer_quant_cache rather than here.
         fused_fp8_indexer_write = li_kv_dtype == "float8" and compressor.is_in_indexer
@@ -772,7 +777,16 @@ class CompressorAscendBackendMixin:
                     f"mode={forward_batch.forward_mode}, "
                     f"ratio={compressor.ratio}, loc={loc.numel()}, kv={kv.shape[0]}"
                 )
-            if forward_batch.forward_mode.is_target_verify():
+            if full_bf16 and override_loc is None:
+                # The compressor emits completed groups densely. Some C4
+                # producers pad the tail with zero, a real slot on arch35.
+                # Normalize just the padding to the BF16 writer's -1 sentinel.
+                fm = self.forward_metadata
+                ratio = compressor.ratio
+                completed = (fm.start_pos + fm.seqused) // ratio - fm.start_pos // ratio
+                rows = torch.arange(loc.numel(), device=loc.device)
+                loc = loc.masked_fill(rows >= completed.sum(), -1)
+            elif forward_batch.forward_mode.is_target_verify():
                 # mqsmla pads the slot map with -1; slot 0 is a real slot.
                 valid = loc >= 0 if is_npu_arch35() else loc != 0
                 if self.graph_mode:
@@ -799,6 +813,9 @@ class CompressorAscendBackendMixin:
         # a legitimate step outcome. Static shape read, so graph capture is unaffected.
         if kv.shape[0] == 0:
             return
+
+        if full_bf16 and loc is None:
+            raise RuntimeError("DSV4 BF16 compressor requires a slot mapping")
 
         if fused_fp8_indexer_write:
             if loc is None:
@@ -1110,104 +1127,47 @@ class C4IndexerAscendBackendMixin:
         weights: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        ratio = c4_indexer.compressor.ratio
-        device = x.device
-        bs = x.shape[0]
-        is_prefill = (
-            forward_batch.forward_mode.is_extend()
-            and not forward_batch.forward_mode.is_target_verify()
+        if x.shape[0] == 0 or forward_batch.forward_mode.is_idle():
+            return torch.full(
+                (x.shape[0], self._dsv4_index_topk),
+                -1,
+                dtype=torch.int32,
+                device=x.device,
+            )
+
+        li_cmp_kv = self.token_to_kv_pool.get_compress_buffer(c4_indexer.layer_id, True)
+        if c4_indexer.compressor.li_kv_dtype == "bf16":
+            from sglang.srt.hardware_backend.npu.attention.dsv4_bf16_indexer import (
+                bf16_c4_topk,
+            )
+
+            fm = self.forward_metadata
+            tp_group = None
+            if getattr(c4_indexer, "enable_indexer_tp", False):
+                tp_group = get_parallel().attn_tp_group
+            return bf16_c4_topk(
+                q,
+                li_cmp_kv,
+                weights,
+                fm.actual_seq_lengths_q_pa,
+                fm.actual_seq_lengths_kv,
+                fm.c4_page_table,
+                self._dsv4_index_topk,
+                tp_group=tp_group,
+            )
+
+        li_kv_scale = self.token_to_kv_pool.get_compress_dequant_scale_buffer(
+            c4_indexer.layer_id, True
+        )
+        return self._forward_npu_fused(
+            c4_indexer, q, li_cmp_kv, li_kv_scale, weights, forward_batch
         )
 
-        li_kv_dtype = getattr(c4_indexer.compressor, "li_kv_dtype", "bf16")
-        if li_kv_dtype in ("int8", "float8"):
-            # Empty/idle rank (T=0) must skip the indexer kernel; test is_idle
-            # rather than .item() since a host sync is illegal during capture.
-            if bs == 0 or forward_batch.forward_mode.is_idle():
-                return torch.full(
-                    (bs, self._dsv4_index_topk),
-                    -1,
-                    dtype=torch.int32,
-                    device=device,
-                )
-            li_cmp_kv = self.token_to_kv_pool.get_compress_buffer(
-                c4_indexer.layer_id, True
-            )
-            li_kv_scale = self.token_to_kv_pool.get_compress_dequant_scale_buffer(
-                c4_indexer.layer_id, True
-            )
-            return self._forward_npu_fused(
-                c4_indexer, q, li_cmp_kv, li_kv_scale, weights, forward_batch
-            )
-
-        # bf16 fallback: per-request einsum + topk, slow but architecture-faithful
-        seqlens_cpu = forward_batch.seq_lens_cpu
-        end_pos = forward_batch.seq_lens.cumsum(dim=0)
-        page_table = self.forward_metadata.c4_page_table
-        attn_tp_size = get_parallel().attn_tp_size
-        topk_idxs: list[torch.Tensor] = []
-        for i, _end_token in enumerate(end_pos):
-            seq_i = int(seqlens_cpu[i])
-            kv_indices = _get_kv_indices(
-                forward_batch,
-                seq_i // ratio,
-                page_table,
-                i,
-                seq_i // ratio,
-                page_size=self.page_size // ratio,
-            )
-            kv_cache_value = self.token_to_kv_pool.get_compress_buffer(
-                c4_indexer.layer_id, True, kv_indices
-            )
-            if is_prefill:
-                start = 0 if i == 0 else int(end_pos[i - 1])
-                end = int(end_pos[i])
-                index_score = torch.einsum(
-                    "shd,td->sht",
-                    q[start:end, ...],
-                    kv_cache_value.squeeze(1),
-                )
-                index_score = (
-                    index_score.relu_() * weights.unsqueeze(-1)[start:end, ...]
-                ).sum(dim=1)
-                if attn_tp_size > 1 and getattr(c4_indexer, "enable_indexer_tp", False):
-                    get_parallel().attn_tp_group.all_reduce(index_score)
-                arange_kv = torch.arange(seq_i // ratio, device=device)
-                arange_q = torch.arange(1, seq_i + 1, device=device).unsqueeze(1)
-                causal = arange_kv.repeat(seq_i, 1) >= (arange_q // ratio)
-                index_score += torch.where(
-                    causal, float("-inf"), torch.zeros((), device=device)
-                )
-                topk_idx = index_score.topk(
-                    min(self._dsv4_index_topk, seq_i // ratio), dim=-1
-                )[1]
-                drop = topk_idx >= (
-                    torch.arange(1, seq_i + 1, device=device).unsqueeze(1) // ratio
-                )
-                topk_idx = torch.where(drop, -1, topk_idx)
-            else:
-                index_score = torch.einsum(
-                    "shd,td->sht",
-                    q[i : i + 1, ...],
-                    kv_cache_value.squeeze(1),
-                )
-                index_score = (index_score.relu_() * weights.unsqueeze(-1)[i]).sum(
-                    dim=1
-                )
-                topk_idx = index_score.topk(
-                    min(self._dsv4_index_topk, seq_i // ratio), dim=-1
-                )[1]
-            topk_idx = F.pad(
-                topk_idx,
-                (0, self._dsv4_index_topk - topk_idx.shape[-1]),
-                mode="constant",
-                value=-1,
-            )
-            topk_idxs.append(topk_idx)
-        return torch.cat(topk_idxs, dim=0).to(dtype=torch.int32)
-
     def _ensure_npu_c4_indexer(self, c4_indexer, device: torch.device) -> None:
-        # Ascend 950's lightning indexer consumes FP8 K + fp32 scales; pre-Ascend 950 stays int8.
-        c4_indexer.compressor.li_kv_dtype = "float8" if is_npu_arch35() else "int8"
+        if getattr(self, "_full_bf16", False):
+            c4_indexer.compressor.li_kv_dtype = "bf16"
+        else:
+            c4_indexer.compressor.li_kv_dtype = "float8" if is_npu_arch35() else "int8"
         if getattr(c4_indexer, "hadamard_matrix", None) is None:
             H = _walsh_hadamard_matrix(c4_indexer.head_dim, torch.float32, device)
             c4_indexer.register_buffer("hadamard_matrix", H, persistent=False)
@@ -2891,6 +2851,7 @@ class DeepseekV4AscendAttnBackend(
 
     supports_ragged_verify_graph = True
     _is_dsv41_a3_dspark_draft = False
+    _full_bf16 = False
 
     def __init__(
         self,
@@ -2902,6 +2863,20 @@ class DeepseekV4AscendAttnBackend(
         cfg = model_runner.model_config
         self._dsv4_config = cfg
         tp_size = get_parallel().attn_tp_size
+        self._full_bf16 = envs.SGLANG_DSV4_NPU_BF16.get()
+        if self._full_bf16:
+            if not is_npu_arch35() or cfg.hf_config.model_type != "deepseek_v4":
+                raise ValueError(
+                    "SGLANG_DSV4_NPU_BF16 requires DeepSeek-V4 on Ascend 950"
+                )
+            if cfg.num_attention_heads % tp_size or cfg.hf_config.o_groups % tp_size:
+                raise ValueError(
+                    "Attention TP must divide num_attention_heads and o_groups"
+                )
+            logger.info(
+                "DeepSeek-V4 A5 BF16: unquantized SWA, C4, C128 and index K. "
+                "Using tiled PyTorch attention and index selection."
+            )
         self._dsv4_q_head_num = cfg.num_attention_heads // tp_size
         self._dsv4_kv_head_num = 1  # V4 MQA / latent
         self._dsv4_head_dim = cfg.head_dim
@@ -3073,9 +3048,18 @@ class DeepseekV4AscendAttnBackend(
             NPUDSV4KVLayout,
         )
 
-        expected = swa_pool.dsv4_arch35_packed_kv_dim
         layout = getattr(swa_pool, "layout", None)
         rows = getattr(swa_pool, "kv_cache_total_dim", None)
+        if self._full_bf16:
+            if (
+                layout is not NPUDSV4KVLayout.V4_FULL_BF16
+                or rows != self._dsv4_head_dim
+            ):
+                raise ValueError(
+                    "The BF16 draft needs full-width, unquantized SWA rows"
+                )
+            return
+        expected = swa_pool.dsv4_arch35_packed_kv_dim
         if layout is not NPUDSV4KVLayout.V4_FP8 or rows != expected:
             raise ValueError(
                 "draft SWA pool must use the V4 row format the V4 sparse-attention "
@@ -3375,43 +3359,45 @@ class DeepseekV4AscendAttnBackend(
                     device=device,
                 )
 
-        # Sizes come from the V4 kernels' ABI rather than from probing synthetic
-        # inputs. c1a/c4a/c128a/li_quant serve the V4 kernels; V4.1 sizes its own
-        # buffers through the ds41 probes.
-        attention_metadata_size = (
-            npu_attention_ops.get_mixed_quant_sparse_flash_mla_metadata_size()
-            if is_npu_arch35()
-            else npu_attention_ops.get_sparse_flash_mla_metadata_size()
-        )
-        if self._dsv4_has_c4:
-            for key in (
-                "kernel_metadata_c1a",
-                "kernel_metadata_c4a",
-                "kernel_metadata_c128a",
-            ):
-                self.graph_metadata[key] = torch.zeros(
+        if not self._full_bf16:
+            # Sizes come from the V4 kernels' ABI rather than from probing synthetic
+            # inputs. c1a/c4a/c128a/li_quant serve the V4 kernels; V4.1 sizes its own
+            # buffers through the ds41 probes.
+            attention_metadata_size = (
+                npu_attention_ops.get_mixed_quant_sparse_flash_mla_metadata_size()
+                if is_npu_arch35()
+                else npu_attention_ops.get_sparse_flash_mla_metadata_size()
+            )
+            if self._dsv4_has_c4:
+                for key in (
+                    "kernel_metadata_c1a",
+                    "kernel_metadata_c4a",
+                    "kernel_metadata_c128a",
+                ):
+                    self.graph_metadata[key] = torch.zeros(
+                        attention_metadata_size, dtype=torch.int32, device=device
+                    )
+                self.graph_metadata["kernel_metadata_li_quant"] = torch.zeros(
+                    npu_indexer_ops.get_quant_lightning_indexer_metadata_size(),
+                    dtype=torch.int32,
+                    device=device,
+                )
+
+            elif self.is_draft_worker:
+                # A draft worker empties the ratio list, so it matches neither
+                # generation gate -- but its decode graphs still run the SWA
+                # kernels, whose one dispatch table is c1a_metadata.
+                self.graph_metadata["kernel_metadata_c1a"] = torch.zeros(
                     attention_metadata_size, dtype=torch.int32, device=device
                 )
-            self.graph_metadata["kernel_metadata_li_quant"] = torch.zeros(
-                npu_indexer_ops.get_quant_lightning_indexer_metadata_size(),
-                dtype=torch.int32,
-                device=device,
-            )
 
+        if self._dsv4_has_c4:
             self.graph_metadata["c4_topk_indices"] = torch.full(
                 (max_num_tokens, self._dsv4_index_topk),
                 -1,
                 dtype=torch.int32,
                 device=device,
             )
-        elif self.is_draft_worker:
-            # A draft worker empties the ratio list, so it matches neither
-            # generation gate -- but its decode graphs still run the SWA
-            # kernels, whose one dispatch table is c1a_metadata.
-            self.graph_metadata["kernel_metadata_c1a"] = torch.zeros(
-                attention_metadata_size, dtype=torch.int32, device=device
-            )
-
         if self._is_dspark_draft_worker:
             block_size = self._dsv4_graph_tokens_per_req
             sparse_width = _dspark_sparse_width(
@@ -3568,19 +3554,20 @@ class DeepseekV4AscendAttnBackend(
             metadata.positions_cmp_padding_c128 = torch.zeros(
                 c128_pad, dtype=torch.int64, device=device
             )
-            # c1a/c4a/c128a/li_quant are the V4 kernels' metadata buffers only.
-            metadata.kernel_metadata.update(
-                {
-                    "c1a_metadata": self.graph_metadata["kernel_metadata_c1a"],
-                    "c4a_metadata": self.graph_metadata["kernel_metadata_c4a"],
-                    "c128a_metadata": self.graph_metadata["kernel_metadata_c128a"],
-                    "li_quant_metadata": self.graph_metadata[
-                        "kernel_metadata_li_quant"
-                    ],
-                }
-            )
+            if not self._full_bf16:
+                # c1a/c4a/c128a/li_quant are the V4 kernels' metadata buffers only.
+                metadata.kernel_metadata.update(
+                    {
+                        "c1a_metadata": self.graph_metadata["kernel_metadata_c1a"],
+                        "c4a_metadata": self.graph_metadata["kernel_metadata_c4a"],
+                        "c128a_metadata": self.graph_metadata["kernel_metadata_c128a"],
+                        "li_quant_metadata": self.graph_metadata[
+                            "kernel_metadata_li_quant"
+                        ],
+                    }
+                )
             metadata.c4_topk_indices = self.graph_metadata["c4_topk_indices"][:T, :]
-        elif self.is_draft_worker:
+        elif self.is_draft_worker and not self._full_bf16:
             # Draft worker decode graphs run the SWA kernels only; c1a is the
             # one dispatch table they read. Replay refreshes it in place via
             # _refresh_graph_kernel_metadata.
@@ -4661,6 +4648,9 @@ class DeepseekV4AscendAttnBackend(
         actual_seq_lengths_q_pa: torch.Tensor,
         actual_seq_lengths_kv: torch.Tensor,
     ) -> dict:
+        if self._full_bf16:
+            # Both index selection and attention read live page tables directly.
+            return {}
         fm = self.forward_metadata
         if self._is_dsv41_a3_dspark_draft:
             return {"c1a_metadata": self._dsv41_a3_draft_kernel_metadata(bs)}
@@ -4813,6 +4803,8 @@ class DeepseekV4AscendAttnBackend(
             self.store_cache(
                 layer_id=layer.layer_id, swa_k=k, forward_batch=forward_batch
             )
+        if self._full_bf16:
+            return self._forward_bf16(q, layer, attn_sink, compress_ratio)
         if self._dsv4_has_low_ratio:
             # V4.1 uses ds41.mixed_quant_sparse_flash_mla_dsl for every ratio:
             # both sides are explicit sparse indices, so ratio 0 included.
@@ -4823,6 +4815,48 @@ class DeepseekV4AscendAttnBackend(
             return self._forward_swa(q, layer, forward_batch, attn_sink)
         return self._forward_compressed(
             q, layer, forward_batch, attn_sink, compress_ratio
+        )
+
+    def _forward_bf16(self, q, layer, attn_sink, ratio):
+        from sglang.srt.hardware_backend.npu.attention.dsv4_bf16 import (
+            bf16_sparse_attention,
+        )
+
+        fm = self.forward_metadata
+        pool = self.token_to_kv_pool
+        swa = pool.get_swa_buffer(layer.layer_id)
+        compressed = table = topk = None
+        if ratio:
+            compressed = pool.get_compress_buffer(layer.layer_id, False)
+            table = getattr(fm, f"c{ratio}_page_table")
+            if ratio == 4:
+                state = getattr(fm, "dsv4_prefill_graph_state", None)
+                topk = (
+                    state.topk_by_layer[layer.layer_id]
+                    if state is not None
+                    else fm.c4_topk_indices
+                )
+            else:
+                # Decode graphs reserve a full-width table for the sidecar.
+                # Each C128 page covers many more tokens than an SWA page.
+                capacity = fm.swa_page_table.shape[1] * swa.shape[1]
+                span = ratio * compressed.shape[1]
+                table = table[:, : (capacity + span - 1) // span]
+        return bf16_sparse_attention(
+            q,
+            swa,
+            fm.swa_page_table,
+            fm.actual_seq_lengths_q_pa,
+            fm.actual_seq_lengths_kv,
+            scale=layer.scaling,
+            window=self._dsv4_sliding_window_size,
+            sinks=attn_sink,
+            ratio=ratio,
+            compressed=compressed,
+            compressed_table=table,
+            topk=topk,
+            window_indices=fm.ori_sparse_indices,
+            window_lengths=fm.ori_topk_length,
         )
 
     def _dsv41_a3_draft_attention_kwargs(self, metadata=None):
