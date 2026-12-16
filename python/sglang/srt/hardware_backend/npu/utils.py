@@ -166,6 +166,10 @@ def set_default_server_args(args: "ServerArgs"):
     """
 
     cfg = resolving_view(args)
+    if envs.SGLANG_DSV4_NPU_BF16.get():
+        from sglang.srt.hardware_backend.npu.dsv4.bf16_weights import configure_rollout
+
+        configure_rollout(cfg)
 
     # NPU only works with "ascend" attention backend for now
     declare_resolution(

@@ -1430,6 +1430,26 @@ class TestDSV4LowRatioBudget(CustomTestCase):
                 128 * 1024 * 2,
             )
 
+    def test_a5_bf16_budget_includes_unquantized_index_and_reserved_pages(self):
+        from sglang.srt.environ import envs
+
+        with (
+            envs.SGLANG_DSV4_NPU_BF16.override(True),
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.is_npu_arch35", return_value=True
+            ),
+            self._planner("v4", None, 128, 128, [4, 128], [], npu=True) as planner,
+            patch("sglang.srt.runtime_context.get_schedule") as schedule,
+        ):
+            schedule.return_value.c128_page_size = 16
+            self.assertEqual(planner.kv_bytes, 1024)
+            self.assertEqual(planner.indexer_bytes_per_token, 256)
+            # 12,800 full tokens produce 100 C128 rows in seven pages.
+            self.assertEqual(
+                planner._get_low_ratio_kv_padding_bytes(12800),
+                2 * 128 * 1024 + 32 * (1024 + 256) + 12 * 1024,
+            )
+
     def test_npu_v41_budget_uses_distinct_swa_and_compressed_rows(self):
         npu_utils = "sglang.srt.hardware_backend.npu.utils"
         with (

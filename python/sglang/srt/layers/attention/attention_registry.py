@@ -273,6 +273,15 @@ def create_dsv4_backend(runner):
             f"DeepSeek-V4 cutedsl_h16 prefill requires CUDA SM90, not {platform}."
         )
     if _is_npu:
+        from sglang.srt.environ import envs
+
+        if envs.SGLANG_DSV4_NPU_BF16.get():
+            from sglang.srt.hardware_backend.npu.attention.dsv4_bf16_backend import (
+                BF16AscendAttnBackend,
+            )
+
+            return BF16AscendAttnBackend(runner)
+
         from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
             DeepseekV4AscendAttnBackend,
         )

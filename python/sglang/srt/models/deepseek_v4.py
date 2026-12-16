@@ -5637,7 +5637,13 @@ class DeepseekV4ForCausalLM(
         # Must mirror MQALayer.__init__'s `quantize_wo_a`: dequantizing wo_a here
         # while the layer allocated an FP8 parameter (or vice versa) fails the
         # weight loader's dtype check.
-        if not (self.wo_a_fp8 or self.use_npu_arch35_mxfp8_wo_a):
+        if _is_npu and envs.SGLANG_DSV4_NPU_BF16.get():
+            from sglang.srt.hardware_backend.npu.dsv4.bf16_weights import (
+                checked_bf16_weights,
+            )
+
+            weights = checked_bf16_weights(weights, is_nextn=is_nextn)
+        elif not (self.wo_a_fp8 or self.use_npu_arch35_mxfp8_wo_a):
             weights = _prepare_deepseek_v4_weights(
                 weights,
                 self.quant_config,
