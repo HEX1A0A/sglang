@@ -43,7 +43,7 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
             )
             assert self._draft_swa_layers > 0, "DSpark draft layer count is required"
             self._draft_kv_priced_exactly = True
-        v4_layout = NPUDSV4KVLayout.for_v4(arch35)
+        v4_layout = NPUDSV4KVLayout.for_v4(arch35, cfg.hf_config)
         self._bf16_v4 = (
             v4_layout is NPUDSV4KVLayout.V4_FULL_BF16
             and self._compressed_layout is None

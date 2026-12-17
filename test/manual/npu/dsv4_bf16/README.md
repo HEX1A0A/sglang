@@ -3,8 +3,15 @@
 This is an opt-in path for single-node post-training rollouts on A5.
 SGLang generates samples, returns log probabilities and accepts refreshed
 weights. An external trainer owns gradients and optimizer steps. The
-launcher sets `SGLANG_DSV4_NPU_BF16=1`. The default A5 KV layout stays
-packed when the flag is off.
+launcher sets `SGLANG_ENABLE_DSV4_NPU_BF16=1`. The default A5 KV layout stays
+packed when the flag is off. The previous name `SGLANG_DSV4_NPU_BF16`
+is a deprecated alias. The new name takes precedence.
+
+Run the launcher with `bash` so its kernel settings stay in that process.
+For a custom Engine, apply the exports in `launch.sh` before importing
+SGLang in a dedicated worker process. Initialization reports incompatible
+settings without rewriting the caller's kernel switches. The worker checks
+the device, graph mode and attention TP before constructing the layers.
 
 The target loads unquantized BF16 projections and experts. SWA, C4, C128
 and the C4 index keys use BF16 rows without quantization scales. Attention
@@ -83,11 +90,18 @@ To check a weight update, start an isolated Engine with the same launcher.
 REFIT_TEST=1 bash test/manual/npu/dsv4_bf16/launch.sh
 ```
 
-The test opens a weight-update session, replaces the layer 2 WKV projection
-with zeros in the private Engine and flushes cached prefixes. It restores
-the original projection in a second session and checks that the initial
-greedy token IDs and log probabilities return (absolute tolerance 0.01).
-The on-disk checkpoint stays unchanged. Only a single projection is updated.
+Use `Engine.update_weights_from_tensor` with its default `load_format=None`
+and `flush_cache=True` inside a weight-update session. BF16 rollout rejects
+`load_format="direct"` because it skips dtype checks and the refresh of
+the per-rank attention sink.
+
+The test independently changes and restores layer 2 WKV, the attention sink
+and one routed expert's down projection. It uses the layer 2 hash table
+(`tid2eid`) to select an expert for the final prompt token. Each update
+must change at least one generated ID or log probability. Each restore
+must recover the original greedy IDs and log probabilities (absolute
+tolerance 0.01). The private Engine flushes its cache on all six updates.
+The on-disk checkpoint stays unchanged.
 
 For replay, start a new server with attention DP equal to TP. This gives
 the mainline indexer capturer one attention TP rank per group.
@@ -109,7 +123,7 @@ the expert ID check because mainline HashTopK does not capture them.
 
 ## Existing A5 model regression checks
 
-Use a fresh shell with `SGLANG_DSV4_NPU_BF16` unset. Run the existing
+Use a fresh shell with both `SGLANG_ENABLE_DSV4_NPU_BF16` and its old alias unset. Run the existing
 weight's normal production command separately on the base commit and on
 this branch, using the same device set, graph settings, image and load.
 Do not use the BF16 launcher for this comparison. Compare greedy IDs and

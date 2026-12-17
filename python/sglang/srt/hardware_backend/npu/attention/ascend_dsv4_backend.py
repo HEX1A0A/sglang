@@ -5373,3 +5373,15 @@ class DeepseekV4AscendMultiStepDraftBackend:
                 forward_batch.out_cache_loc_dsv4 = old_bundle
 
         self.common_template(forward_batch, call_fn)
+
+
+def create_npu_dsv4_backend(runner):
+    from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import uses_full_bf16
+
+    if not uses_full_bf16(runner.model_config.hf_config):
+        return DeepseekV4AscendAttnBackend(runner)
+    from sglang.srt.hardware_backend.npu.attention.dsv4_bf16_backend import (
+        BF16AscendAttnBackend,
+    )
+
+    return BF16AscendAttnBackend(runner)

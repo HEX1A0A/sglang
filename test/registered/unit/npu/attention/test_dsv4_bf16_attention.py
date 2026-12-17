@@ -1,11 +1,10 @@
 """Portable numerical tests for the Ascend DeepSeek-V4 BF16 path."""
 
-import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import torch
+
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.dsv4_bf16 import (
     bf16_sparse_attention,
@@ -16,17 +15,18 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_bf16_indexer import bf16_c4_
 from sglang.srt.hardware_backend.npu.dsv4.bf16_weights import (
     checked_bf16_weights,
     configure_bf16,
-    configure_rollout,
+    validate_rollout,
 )
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     NPUDSV4KVLayout as Layout,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-class TestBF16Attention(unittest.TestCase):
+class TestBF16Attention(CustomTestCase):
     def test_ragged_prefill_and_decode(self):
         # Two requests with different prefixes, an empty request, and a
         # padded row. Physical pages are deliberately out of logical order.
@@ -148,48 +148,88 @@ class TestBF16Attention(unittest.TestCase):
             )
 
 
-class TestBF16Weights(unittest.TestCase):
+class TestBF16Weights(CustomTestCase):
     def test_v4_layout_opt_in(self):
-        with envs.SGLANG_DSV4_NPU_BF16.override(False):
-            self.assertIs(Layout.for_v4(True), Layout.V4_FP8)
-            self.assertIs(Layout.for_v4(False), Layout.V4_BF16)
-        with envs.SGLANG_DSV4_NPU_BF16.override(True):
-            self.assertIs(Layout.for_v4(False), Layout.V4_BF16)
-            layout = Layout.for_v4(True)
+        plain = SimpleNamespace(model_type="deepseek_v4")
+        self.assertIs(Layout.for_v4(True, plain), Layout.V4_FP8)
+        self.assertIs(Layout.for_v4(False, plain), Layout.V4_BF16)
+        hf = SimpleNamespace(model_type="deepseek_v4")
+        configure_bf16(
+            SimpleNamespace(hf_config=hf, dtype=torch.bfloat16, quantization=None)
+        )
+        with envs.SGLANG_ENABLE_DSV4_NPU_BF16.override(False):
+            with self.assertRaisesRegex(ValueError, "Ascend 950"):
+                Layout.for_v4(False, hf)
+            layout = Layout.for_v4(True, hf)
             self.assertEqual(layout.kv_info(448, 64), (512, torch.bfloat16))
             self.assertEqual(
                 layout.indexer_kv_info(128), (128, 0, torch.bfloat16, torch.float32)
             )
             self.assertEqual(
-                Layout.V4_FP8.indexer_kv_info(128),
+                Layout.for_v4(True, plain).indexer_kv_info(128),
                 (128, 1, torch.float8_e4m3fn, torch.float32),
             )
 
     def test_rollout_options(self):
-        options = {
-            "kv_cache_dtype": "auto",
-            "moe_a2a_backend": "none",
-            "enable_deepseek_v4_fp4_indexer": False,
-            "speculative_algorithm": None,
-            "disaggregation_mode": "null",
-            "enable_hierarchical_cache": False,
-            "enable_dsa_cache_layer_split": False,
-            "enable_prefill_cp": False,
-            "attn_cp_size": 1,
-            "dcp_size": 1,
-        }
-        with patch.dict(os.environ), envs.SGLANG_DSV4_FP4_EXPERTS.override(False):
-            configure_rollout(SimpleNamespace(**options))
-            self.assertTrue(envs.SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT.get())
-            self.assertFalse(envs.SGLANG_OPT_USE_FUSED_HASH_TOPK.get())
-            for name, value in (
-                ("kv_cache_dtype", "fp8_e4m3"),
-                ("enable_deepseek_v4_fp4_indexer", True),
-                ("enable_dsa_cache_layer_split", True),
-                ("dcp_size", 2),
-            ):
-                with self.subTest(name=name), self.assertRaises(ValueError):
-                    configure_rollout(SimpleNamespace(**{**options, name: value}))
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+        from sglang.srt.server_args import ServerArgs
+
+        options = dict(
+            kv_cache_dtype="auto",
+            moe_a2a_backend="none",
+            enable_deepseek_v4_fp4_indexer=False,
+            speculative_algorithm=None,
+            disaggregation_mode="null",
+            enable_hierarchical_cache=False,
+            enable_dsa_cache_layer_split=False,
+            enable_prefill_cp=False,
+            attn_cp_size=1,
+            dcp_size=1,
+        )
+
+        def validate(**overrides):
+            args = ServerArgs(model_path="dummy", **{**options, **overrides})
+            validate_rollout(resolving_view(args))
+
+        with (
+            envs.SGLANG_ENABLE_DSV4_NPU_BF16.override(False),
+            envs.SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT.override(False),
+            envs.SGLANG_OPT_USE_FUSED_HASH_TOPK.override(True),
+            envs.SGLANG_DSV4_FP4_EXPERTS.override(False),
+            envs.SGLANG_DSV4_FP4_DEQUANT.override(False),
+            envs.SGLANG_OPT_USE_ONLINE_COMPRESS.override(False),
+            envs.SGLANG_DSV4_COMPRESS_STATE_DTYPE.override("float32"),
+        ):
+            with envs.SGLANG_ENABLE_DSV4_NPU_BF16.override(True):
+                with self.assertRaisesRegex(
+                    ValueError, "SGLANG_OPT_USE_FUSED_HASH_TOPK"
+                ):
+                    validate()
+                self.assertFalse(envs.SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT.get())
+                self.assertTrue(envs.SGLANG_OPT_USE_FUSED_HASH_TOPK.get())
+                with (
+                    envs.SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT.override(True),
+                    envs.SGLANG_OPT_USE_FUSED_HASH_TOPK.override(False),
+                    envs.SGLANG_OPT_FUSE_WQA_WKV.override(False),
+                    envs.SGLANG_OPT_FP8_WO_A_GEMM.override(False),
+                    envs.SGLANG_OPT_BF16_FP32_GEMM_ALGO.override("torch"),
+                    envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.override(False),
+                    envs.SGLANG_OPT_USE_TILELANG_MHC_POST.override(False),
+                    envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.override(False),
+                ):
+                    validate()
+                    for name, value in (
+                        ("kv_cache_dtype", "fp8_e4m3"),
+                        ("enable_deepseek_v4_fp4_indexer", True),
+                        ("enable_dsa_cache_layer_split", True),
+                        ("dcp_size", 2),
+                    ):
+                        with self.subTest(name=name), self.assertRaises(ValueError):
+                            validate(**{name: value})
+                    validate()
+            self.assertFalse(envs.SGLANG_ENABLE_DSV4_NPU_BF16.get())
+            self.assertFalse(envs.SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT.get())
+            self.assertTrue(envs.SGLANG_OPT_USE_FUSED_HASH_TOPK.get())
 
     def test_refit_weight_stream(self):
         name = "layers.2.attn.wo_a.weight"

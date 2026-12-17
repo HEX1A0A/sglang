@@ -9,14 +9,33 @@ from safetensors import safe_open
 from smoke import OUTPUT_TOKENS, check_output, compare
 
 
-def read_projection(root):
-    target = "layers.2.attn.wkv.weight"
+def read_tensor(root, target):
     for shard in sorted(root.glob("*.safetensors")):
         with safe_open(shard, framework="pt", device="cpu") as f:
             for key in f.keys():  # noqa: SIM118 - safe_open is not iterable
-                if canonical_name(key) == target:
+                name = canonical_name(key).replace(".topk.tid2eid", ".gate.tid2eid")
+                if name == target:
                     return key, f.get_tensor(key)
     raise ValueError(f"Missing {target}")
+
+
+def refit_cases(root, last_token):
+    # The third hash layer routes the last prompt token deterministically.
+    # Select a live expert so the first output logprob exercises its down projection.
+    _, mapping = read_tensor(root, "layers.2.ffn.gate.tid2eid")
+    expert = mapping[last_token, 0].item()
+    for target in (
+        "layers.2.attn.wkv.weight",
+        "layers.2.attn.attn_sink",
+        f"layers.2.ffn.experts.{expert}.w2.weight",
+    ):
+        name, original = read_tensor(root, target)
+        # Suppress attention with a large positive sink. Zero may already
+        # be the learned value on some heads.
+        replacement = original.new_full(
+            original.shape, 100 if target.endswith("attn_sink") else 0
+        )
+        yield name, original, replacement
 
 
 def update(engine, name, tensor):
@@ -34,7 +53,7 @@ def update(engine, name, tensor):
         require_success(engine.end_weight_update())
 
 
-def check(engine, name, original):
+def check(engine, root):
     prompt = random.Random(950).choices(range(1024, 50000), k=129)
 
     def sample():
@@ -51,17 +70,18 @@ def check(engine, name, original):
         return {"refit": check_output("refit", prompt, out)}
 
     before = sample()
-    try:
-        update(engine, name, original.new_zeros(original.shape))
-        changed = sample()
-    finally:
-        update(engine, name, original)
-    compare(sample(), before, atol=0.01)
-    if changed == before:
-        raise ValueError(
-            "Zeroing the KV projection did not change any token or log probability"
-        )
-    print(f"PASS BF16 refit and restore of {name}")
+    for name, original, replacement in refit_cases(root, prompt[-1]):
+        try:
+            update(engine, name, replacement)
+            changed = sample()
+        finally:
+            update(engine, name, original)
+        compare(sample(), before, atol=0.01)
+        if changed == before:
+            raise ValueError(
+                f"Updating {name} did not change any token or log probability"
+            )
+        print(f"PASS BF16 refit and restore of {name}")
 
 
 if __name__ == "__main__":
@@ -73,9 +93,8 @@ if __name__ == "__main__":
 
     load_plugins()
     args = prepare_server_args(sys.argv[1:])
-    name, weight = read_projection(Path(os.environ["MODEL_PATH"]))
     engine = Engine(server_args=args)
     try:
-        check(engine, name, weight)
+        check(engine, Path(os.environ["MODEL_PATH"]))
     finally:
         engine.shutdown()

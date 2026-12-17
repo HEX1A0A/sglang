@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 # Single-node eager baseline. Run in an initialized SGLang Ascend 950 environment.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+    echo "Run this launcher with bash in a separate process." >&2
+    return 1
+fi
 set -eo pipefail
 : "${MODEL_PATH:?Set MODEL_PATH to a local DeepSeek-V4-Flash BF16 export}"
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -7,7 +11,7 @@ root=$(cd "$here/../../../.." && pwd)
 export PYTHONPATH="$root/python${PYTHONPATH:+:$PYTHONPATH}"
 python3 "$here/check_checkpoint.py" "$MODEL_PATH"
 
-export SGLANG_DSV4_NPU_BF16=1
+export SGLANG_ENABLE_DSV4_NPU_BF16=1
 export SGLANG_DSV4_FP4_EXPERTS=0
 export SGLANG_DSV4_FP4_DEQUANT=0
 export SGLANG_OPT_USE_ONLINE_COMPRESS=0

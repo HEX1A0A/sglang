@@ -1182,7 +1182,7 @@ class ModelConfig:
         # Verify quantization
         self._verify_quantization()
         self._apply_load_format_quantization(load_format)
-        if envs.SGLANG_DSV4_NPU_BF16.get() and is_npu():
+        if envs.SGLANG_ENABLE_DSV4_NPU_BF16.get() and is_npu():
             from sglang.srt.hardware_backend.npu.dsv4.bf16_weights import configure_bf16
 
             configure_bf16(self)

@@ -1,15 +1,13 @@
 """Eager DeepSeek-V4 rollouts on Ascend 950 with no packed KV or index K."""
 
 import torch
+
 from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
     DeepseekV4AscendAttnBackend,
 )
 from sglang.srt.hardware_backend.npu.attention.dsv4_bf16 import bf16_sparse_attention
 from sglang.srt.hardware_backend.npu.attention.dsv4_bf16_indexer import bf16_c4_topk
 from sglang.srt.hardware_backend.npu.dsv4.bf16_pool import BF16TokenToKVPool
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
-from sglang.srt.runtime_context import get_parallel
 
 
 class BF16AscendAttnBackend(DeepseekV4AscendAttnBackend):
@@ -20,18 +18,6 @@ class BF16AscendAttnBackend(DeepseekV4AscendAttnBackend):
     """
 
     def __init__(self, model_runner):
-        if not is_npu_arch35():
-            raise ValueError("DeepSeek-V4 NPU BF16 requires Ascend 950")
-        hf = model_runner.model_config.hf_config
-        tp = get_parallel().attn_tp_size
-        if hf.num_attention_heads % tp or hf.o_groups % tp:
-            raise ValueError(
-                "Attention TP must divide both the head and output group counts"
-            )
-        if not cuda_graph_fully_disabled():
-            raise ValueError(
-                "Use --disable-decode-cuda-graph --disable-prefill-cuda-graph for BF16 rollouts"
-            )
         super().__init__(model_runner)
         if not isinstance(self.token_to_kv_pool, BF16TokenToKVPool):
             raise TypeError("DeepSeek-V4 BF16 requires unquantized KV pools")
@@ -73,9 +59,6 @@ class BF16AscendAttnBackend(DeepseekV4AscendAttnBackend):
             fm.actual_seq_lengths_kv,
             fm.c4_page_table,
             self._dsv4_index_topk,
-            tp_group=get_parallel().attn_tp_group
-            if getattr(c4_indexer, "enable_indexer_tp", False)
-            else None,
         )
 
     def _forward_swa(self, q, layer, forward_batch, attn_sink):

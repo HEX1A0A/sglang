@@ -1251,6 +1251,7 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         *,
         npu=False,
         draft_stages=0,
+        npu_v4_layout=None,
     ):
         from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
         from sglang.srt.model_executor import pool_configurator
@@ -1287,6 +1288,8 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         mr.model_config.window_size = 128
         mr.model_config.hf_config.architectures = ["DeepseekV4ForCausalLM"]
         mr.model_config.hf_config.kv_source_layer_ids = sources
+        if npu_v4_layout is not None:
+            mr.model_config.hf_config._npu_v4_layout = npu_v4_layout
         if draft_stages:
             mr.spec_algorithm.is_dspark.return_value = True
             mr.spec_algorithm.is_none.return_value = False
@@ -1431,17 +1434,24 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             )
 
     def test_a5_bf16_budget_includes_unquantized_index_and_reserved_pages(self):
-        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import NPUDSV4KVLayout
 
         with (
-            envs.SGLANG_DSV4_NPU_BF16.override(True),
             patch(
                 "sglang.srt.hardware_backend.npu.utils.is_npu_arch35", return_value=True
             ),
-            self._planner("v4", None, 128, 128, [4, 128], [], npu=True) as planner,
-            patch("sglang.srt.runtime_context.get_schedule") as schedule,
+            self._planner(
+                "v4",
+                None,
+                128,
+                128,
+                [4, 128],
+                [],
+                npu=True,
+                npu_v4_layout=NPUDSV4KVLayout.V4_FULL_BF16,
+            ) as planner,
+            get_schedule().override(c128_page_size=16),
         ):
-            schedule.return_value.c128_page_size = 16
             self.assertEqual(planner.kv_bytes, 1024)
             self.assertEqual(planner.indexer_bytes_per_token, 256)
             # 12,800 full tokens produce 100 C128 rows in seven pages.

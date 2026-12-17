@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import torch
+
 from sglang.srt.hardware_backend.npu.attention.dsv4_bf16 import (
     gather_paged,
     query_rows,
@@ -22,8 +23,6 @@ def bf16_c4_topk(
     kv_lens: torch.Tensor,
     page_table: torch.Tensor,
     topk: int,
-    *,
-    tp_group=None,
 ) -> torch.Tensor:
     """Return logical C4 indices per TND query, with -1 for unused columns.
 
@@ -38,8 +37,7 @@ def bf16_c4_topk(
     if tokens == 0 or capacity == 0 or kv_lens.numel() == 0:
         return out
 
-    # Page-table columns bound the work even during graph replay. Neither
-    # request lengths nor the number of completed groups need a host read.
+    # Page-table columns bound the work without reading lengths on the host.
     masked = torch.finfo(torch.float32).min
     for start in range(0, tokens, _QUERY_TILE):
         end = min(start + _QUERY_TILE, tokens)
@@ -61,8 +59,6 @@ def bf16_c4_topk(
                 keys = keys[0]
             logits = torch.matmul(q[start:end], keys.transpose(-2, -1))
             scores = logits.float().relu_().mul_(head_weights).sum(dim=1)
-            if tp_group is not None:
-                scores = tp_group.all_reduce(scores)
             scores.masked_fill_(~valid | (logical >= completed), masked)
             indices = logical.to(torch.int32).expand_as(scores)
             # Merge the running winners with this tile before discarding it.

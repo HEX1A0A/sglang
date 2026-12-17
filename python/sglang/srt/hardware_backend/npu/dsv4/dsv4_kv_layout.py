@@ -38,13 +38,12 @@ class NPUDSV4KVLayout(str, enum.Enum):
     V41_CMP_FP4 = "v41_fp4"
 
     @classmethod
-    def for_v4(cls, arch35: bool) -> "NPUDSV4KVLayout":
-        """Use the same V4 row contract for budgeting and allocation."""
-        from sglang.srt.environ import envs
-
+    def for_v4(cls, arch35: bool, hf_config) -> "NPUDSV4KVLayout":
+        if not uses_full_bf16(hf_config):
+            return cls.V4_FP8 if arch35 else cls.V4_BF16
         if not arch35:
-            return cls.V4_BF16
-        return cls.V4_FULL_BF16 if envs.SGLANG_DSV4_NPU_BF16.get() else cls.V4_FP8
+            raise ValueError("DeepSeek-V4 NPU BF16 requires Ascend 950")
+        return cls.V4_FULL_BF16
 
     @property
     def is_compressed(self) -> bool:
@@ -152,3 +151,7 @@ class NPUDSV4KVLayout(str, enum.Enum):
 # outside the class body — a tuple there would be unpacked into str.__new__
 # during member creation.
 NPUDSV4KVLayout.COMPRESSED_RATIOS = (1, 2)
+
+
+def uses_full_bf16(hf_config) -> bool:
+    return getattr(hf_config, "_npu_v4_layout", None) is NPUDSV4KVLayout.V4_FULL_BF16

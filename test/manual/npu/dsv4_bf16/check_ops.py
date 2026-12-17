@@ -3,6 +3,7 @@
 import argparse
 
 import torch
+
 from sglang.srt.hardware_backend.npu.attention.dsv4_bf16 import bf16_sparse_attention
 from sglang.srt.hardware_backend.npu.attention.dsv4_bf16_indexer import bf16_c4_topk
 

@@ -4,13 +4,15 @@ import unittest
 from unittest.mock import patch
 
 import torch
+
 from sglang.srt.hardware_backend.npu.attention import dsv4_bf16_indexer as indexer
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
-class TestBF16C4Indexer(unittest.TestCase):
+class TestBF16C4Indexer(CustomTestCase):
     def setUp(self):
         # Q selects the two coordinates independently. With head weights
         # [1, -1], the page scores after ReLU are [3, 0], [5, -5], [-3, 6].

@@ -2444,16 +2444,10 @@ class KVCacheConfigurator:
         layer_shard_kwargs = {}
         if _is_npu:
             from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
-                DSV4NPUTokenToKVPool,
+                get_dsv4_pool_cls,
             )
 
-            pool_cls = DSV4NPUTokenToKVPool
-            if envs.SGLANG_DSV4_NPU_BF16.get():
-                from sglang.srt.hardware_backend.npu.dsv4.bf16_pool import (
-                    BF16TokenToKVPool,
-                )
-
-                pool_cls = BF16TokenToKVPool
+            pool_cls = get_dsv4_pool_cls(self.model_config)
             kv_layout_kwargs = {}
             if self.is_draft_worker:
                 # Draft rows are read by the V4 sparse-attention op, so pin the

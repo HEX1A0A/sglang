@@ -3,6 +3,7 @@
 import logging
 
 import torch
+
 from sglang.srt.hardware_backend.npu.attention.dsv4_bf16 import write_rows
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import NPUDSV4KVLayout
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
