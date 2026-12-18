@@ -32,7 +32,11 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
     DSV4NPUTokenToKVPool,
     get_dsv4_pool_cls,
 )
-from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -128,14 +132,42 @@ class TestBF16Backend(CustomTestCase):
                 self.assertRaisesRegex(ValueError, "Attention TP"),
             ):
                 init_npu_weight_filter(model, self.hf)
-            with (
-                get_context().override_server_args(cuda_graph_config=CudaGraphConfig()),
-                self.assertRaisesRegex(ValueError, "disable-decode"),
-            ):
-                init_npu_weight_filter(model, self.hf)
             self.assertIsNone(_direct_weight_update_error(model))
             self.assertIs(init_npu_weight_filter(model, self.hf), checked_bf16_weights)
             self.assertIn("default load_format", _direct_weight_update_error(model))
+
+    def test_graph_modes(self):
+        configure_bf16(self.cfg)
+        for decode, prefill, allowed in (
+            (Backend.DISABLED, Backend.DISABLED, True),
+            (Backend.FULL, Backend.DISABLED, True),
+            (Backend.DISABLED, Backend.BREAKABLE, True),
+            (Backend.FULL, Backend.BREAKABLE, True),
+            (Backend.BREAKABLE, Backend.DISABLED, False),
+            (Backend.FULL, Backend.FULL, False),
+        ):
+            cfg = CudaGraphConfig(
+                decode=PhaseConfig(backend=decode), prefill=PhaseConfig(backend=prefill)
+            )
+            with (
+                self.subTest(decode=decode, prefill=prefill),
+                get_context().override_server_args(cuda_graph_config=cfg),
+                patch(
+                    "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                    return_value=True,
+                ),
+            ):
+                model = torch.nn.Module()
+                if allowed:
+                    self.assertIs(
+                        init_npu_weight_filter(model, self.hf), checked_bf16_weights
+                    )
+                    self.assertIn(
+                        "default load_format", model._direct_weight_update_error
+                    )
+                else:
+                    with self.assertRaisesRegex(ValueError, "graphs"):
+                        init_npu_weight_filter(model, self.hf)
 
     def _pool(self):
         configure_bf16(self.cfg)
@@ -185,13 +217,19 @@ class TestBF16Backend(CustomTestCase):
             model_config=self.cfg,
             kv_cache_dtype=torch.bfloat16,
             kv_cache_configurator=SimpleNamespace(modelslim_cache_layout=None),
-            req_to_token_pool=SimpleNamespace(req_to_token=None, row_width=128),
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=torch.arange(256).reshape(2, 128),
+                row_width=128,
+                c128_page_size=16,
+                req_to_c128_sidecar=torch.tensor([[0], [1]]),
+            ),
             token_to_kv_pool=self._pool(),
             use_mla_backend=False,
             is_hybrid_swa=False,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             decode_num_tokens_per_req=lambda: 1,
         )
+        runner.token_to_kv_pool.full_to_swa_index_mapping = torch.arange(256)
         # The generic backend creates an NPU step scalar and device masks.
         # This test runs only the eager CPU tensor path.
         from sglang.srt.hardware_backend.npu.attention import ascend_backend
@@ -245,6 +283,159 @@ class TestBF16Backend(CustomTestCase):
                 torch.testing.assert_close(
                     y, torch.full((1, 1, 512), value, dtype=torch.bfloat16)
                 )
+
+    def test_decode_graph_reuses_metadata_without_quantized_kernels(self):
+        b = self._backend()
+        with (
+            patch.object(base, "npu_attention_ops", None),
+            patch.object(base, "npu_indexer_ops", None),
+        ):
+            b.init_cuda_graph_state(2, 2)
+            fb = SimpleNamespace(
+                batch_size=2,
+                forward_mode=ForwardMode.DECODE,
+                req_pool_indices=torch.tensor([1, 0]),
+                spec_info=None,
+                seq_lens=torch.tensor([128, 1]),
+                seq_lens_cpu=torch.tensor([128, 1]),
+                num_padding=0,
+                out_cache_loc=torch.tensor([255, 0]),
+                out_cache_loc_dsv4=SimpleNamespace(
+                    out_c4_loc=torch.tensor([63]), out_c128_loc=torch.tensor([16])
+                ),
+            )
+            b.init_forward_metadata_out_graph(fb, in_capture=True)
+            capture_batch = fb
+            fb = SimpleNamespace(
+                **{**vars(fb), "out_cache_loc": torch.tensor([255]), "num_padding": 1}
+            )
+            fm = b.forward_metadata
+            self.assertEqual(fm.kernel_metadata, {})
+            pointers = [
+                fm.actual_seq_lengths_kv,
+                fm.c4_page_table,
+                fm.c128_page_table,
+                fm.swa_loc,
+            ]
+            b.init_forward_metadata_out_graph(fb)
+            self.assertEqual(fm.actual_seq_lengths_kv.tolist(), [128, 0])
+            self.assertEqual(fm.swa_loc.tolist(), [255, -1])
+            self.assertEqual(fm.c4_page_table[0, 0].item(), 1)
+            self.assertEqual(fm.c128_page_table[0, 0].item(), 1)
+            self.assertEqual(fm.c4_loc[0].item(), 63)
+            self.assertEqual(fm.c128_loc[0].item(), 16)
+            self.assertEqual(fm.seqused.tolist(), [1, 0])
+            self.assertEqual(fb.seq_lens.tolist(), [128, 1])
+            fb.actual_forward_mode = ForwardMode.IDLE
+            b.init_forward_metadata_out_graph(fb)
+            self.assertEqual(fm.actual_seq_lengths_kv.tolist(), [0, 0])
+            self.assertEqual(fm.swa_loc.tolist(), [-1, -1])
+            self.assertEqual(fm.seqused.tolist(), [0, 0])
+            self.assertIs(fm, b.forward_metadata)
+            for before, after in zip(
+                pointers,
+                [
+                    fm.actual_seq_lengths_kv,
+                    fm.c4_page_table,
+                    fm.c128_page_table,
+                    fm.swa_loc,
+                ],
+                strict=True,
+            ):
+                self.assertIs(before, after)
+            buf = b.token_to_kv_pool.get_swa_buffer(2)
+            buf.fill_(5)
+            b.store_cache(
+                layer_id=2,
+                swa_k=torch.ones(2, 512, dtype=torch.bfloat16),
+                forward_batch=capture_batch,
+            )
+            self.assertTrue((buf == 5).all())
+
+    def test_prefill_graph_topk_and_slot_refresh(self):
+        with get_context().override_server_args(
+            c128_page_size=16,
+            enable_encoder_swa_bounded_replay=False,
+            cuda_graph_config=CudaGraphConfig(
+                prefill=PhaseConfig(backend=Backend.BREAKABLE)
+            ),
+        ):
+            b = self._backend()
+            self.assertTrue(b.use_captured_forward_metadata_for_breakable_cuda_graph)
+
+            def batch(n):
+                return SimpleNamespace(
+                    batch_size=1,
+                    forward_mode=ForwardMode.EXTEND,
+                    can_run_tbo=False,
+                    req_pool_indices=torch.tensor([0]),
+                    seq_lens=torch.tensor([n]),
+                    seq_lens_cpu=torch.tensor([n]),
+                    extend_seq_lens_cpu=[n],
+                    extend_prefix_lens_cpu=[0],
+                    extend_prefix_lens=torch.tensor([0]),
+                    extend_seq_lens=torch.tensor([n]),
+                    positions=torch.arange(n),
+                    out_cache_loc=torch.arange(n),
+                    out_cache_loc_dsv4=SimpleNamespace(
+                        out_c4_loc=torch.arange(n // 4),
+                        out_c128_loc=torch.arange(n // 128),
+                    ),
+                    global_num_token_non_padded_cpu=n,
+                    spec_info=None,
+                    spec_algorithm=SpeculativeAlgorithm.NONE,
+                )
+
+            fm = b.init_forward_metadata_for_breakable_cuda_graph_capture(batch(128))
+            loc = fm.swa_loc
+            self.assertTrue((loc == -1).all())
+            self.assertTrue((fm.c4_loc == -1).all())
+            self.assertTrue((fm.c128_loc == -1).all())
+            live = batch(7)
+            b.prepare_forward_metadata_for_breakable_cuda_graph_replay(fm, live)
+            self.assertIs(b.forward_metadata.swa_loc, loc)
+            self.assertEqual(loc[:8].tolist(), [0, 1, 2, 3, 4, 5, 6, -1])
+            self.assertEqual(fm.seqused.tolist(), [7])
+            self.assertEqual(fm.actual_seq_lengths_kv.tolist(), [7])
+            q = torch.zeros(128, 1, 512, dtype=torch.bfloat16)
+            indexer = SimpleNamespace(
+                layer_id=2, compressor=SimpleNamespace(), hadamard_matrix=torch.eye(4)
+            )
+            with (
+                patch.object(
+                    b,
+                    "_forward_prepare",
+                    return_value=(q[:, :, :128], torch.ones(128, 1)),
+                ),
+                patch(
+                    "sglang.srt.hardware_backend.npu.attention.dsv4_bf16_backend.maybe_capture_indexer_topk"
+                ) as capture,
+            ):
+                b.forward_c4_indexer(
+                    x=q, q_lora=q, forward_batch=live, c4_indexer=indexer
+                )
+                staged = fm.dsv4_prefill_graph_state.topk_by_layer[2]
+                capture.assert_called_once_with(0, staged)
+                self.assertEqual(staged[6].tolist(), [0, -1])
+                self.assertTrue((staged[7:] == -1).all())
+            # A later layer overwrites the shared attribute, not the staged tensor.
+            fm.c4_topk_indices = torch.full_like(staged, -1)
+            b.token_to_kv_pool.get_swa_buffer(2).fill_(1)
+            b.token_to_kv_pool.get_compress_buffer(2, False).fill_(7)
+            y = b._attention(q, SimpleNamespace(layer_id=2, scaling=0.5), None, 4)
+            self.assertEqual(y[6, 0, 0].item(), 3)
+            self.assertTrue((y[7:] == 0).all())
+            padded = torch.cat((q, torch.full_like(q, torch.nan)), dim=1)
+            result = b._attention(
+                padded, SimpleNamespace(layer_id=2, scaling=0.5), None, 4
+            )
+            self.assertEqual(result.shape, padded.shape)
+            torch.testing.assert_close(result[:, :1], y)
+            self.assertTrue((result[:, 1] == 0).all())
+            live.global_num_token_non_padded_cpu = 0
+            b.prepare_forward_metadata_for_breakable_cuda_graph_replay(fm, live)
+            self.assertTrue((loc == -1).all())
+            self.assertEqual(fm.seqused.tolist(), [0])
 
     def test_dense_compressor_output_and_incomplete_groups(self):
         b = self._backend()

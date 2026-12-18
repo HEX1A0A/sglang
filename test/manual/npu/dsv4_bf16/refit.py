@@ -53,12 +53,20 @@ def update(engine, name, tensor):
         require_success(engine.end_weight_update())
 
 
-def check(engine, root):
-    prompt = random.Random(950).choices(range(1024, 50000), k=129)
+def check(engine, root, dp_size=1):
+    # One request per rank fits the 128-token prefill graph. Each prompt
+    # ends in the same token so the chosen hash expert runs on every rank.
+    rng = random.Random(950)
+    prompts = [
+        rng.choices(range(1024, 50000), k=128 if dp_size > 1 else 129)
+        for _ in range(dp_size)
+    ]
+    for prompt in prompts:
+        prompt[-1] = prompts[0][-1]
 
     def sample():
         out = engine.generate(
-            input_ids=prompt,
+            input_ids=prompts if dp_size > 1 else prompts[0],
             sampling_params={
                 "temperature": 0,
                 "max_new_tokens": OUTPUT_TOKENS,
@@ -67,34 +75,41 @@ def check(engine, root):
             return_logprob=True,
             logprob_start_len=-1,
         )
-        return {"refit": check_output("refit", prompt, out)}
+        results = out if dp_size > 1 else [out]
+        return {
+            f"refit[{i}]": check_output(f"refit[{i}]", prompt, result)
+            for i, (prompt, result) in enumerate(zip(prompts, results, strict=True))
+        }
 
     before = sample()
-    for name, original, replacement in refit_cases(root, prompt[-1]):
+    for name, original, replacement in refit_cases(root, prompts[0][-1]):
         try:
             update(engine, name, replacement)
             changed = sample()
         finally:
             update(engine, name, original)
         compare(sample(), before, atol=0.01)
-        if changed == before:
-            raise ValueError(
-                f"Updating {name} did not change any token or log probability"
-            )
+        for label in before:
+            if changed[label] == before[label]:
+                raise ValueError(
+                    f"Updating {name} did not change any token or log probability for {label}"
+                )
         print(f"PASS BF16 refit and restore of {name}")
 
 
 if __name__ == "__main__":
     import os
 
+    from sglang.srt.arg_groups.model_override_base import resolving_view
     from sglang.srt.entrypoints.engine import Engine
     from sglang.srt.plugins import load_plugins
     from sglang.srt.server_args import prepare_server_args
 
     load_plugins()
     args = prepare_server_args(sys.argv[1:])
+    dp_size = resolving_view(args).attn_dp_size or 1
     engine = Engine(server_args=args)
     try:
-        check(engine, Path(os.environ["MODEL_PATH"]))
+        check(engine, Path(os.environ["MODEL_PATH"]), dp_size)
     finally:
         engine.shutdown()

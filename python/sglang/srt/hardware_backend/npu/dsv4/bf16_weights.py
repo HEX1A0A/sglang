@@ -113,8 +113,8 @@ def init_npu_weight_filter(model, config):
         return None
 
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-    from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
-    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+    from sglang.srt.runtime_context import get_exec, get_parallel
 
     NPUDSV4KVLayout.for_v4(is_npu_arch35(), config)
     tp = get_parallel().attn_tp_size
@@ -122,9 +122,12 @@ def init_npu_weight_filter(model, config):
         raise ValueError(
             "Attention TP must divide both the head and output group counts"
         )
-    if not cuda_graph_fully_disabled():
+    graph = get_exec().graph.cuda_graph_config
+    if graph.decode.backend not in (Backend.DISABLED, Backend.FULL):
+        raise ValueError("DeepSeek-V4 NPU BF16 supports full or disabled decode graphs")
+    if graph.prefill.backend not in (Backend.DISABLED, Backend.BREAKABLE):
         raise ValueError(
-            "Use --disable-decode-cuda-graph --disable-prefill-cuda-graph for BF16 rollouts"
+            "DeepSeek-V4 NPU BF16 supports breakable or disabled prefill graphs"
         )
     model._direct_weight_update_error = (
         "DeepSeek-V4 NPU BF16 requires the default load_format for dtype checks "

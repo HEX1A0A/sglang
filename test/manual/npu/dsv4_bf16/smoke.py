@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import random
+import time
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -66,8 +67,6 @@ def check_output(label, prompt, result):
 
 def check_replay(args):
     """Check one short rollout so the response stays small even with C4 top-k."""
-    import numpy as np
-
     cfg = json.loads(args.replay_config.read_text())
     prompt = random.Random(951).choices(range(1024, 50000), k=129)
     result = request_json(
@@ -86,7 +85,15 @@ def check_replay(args):
             "return_routed_experts": True,
         },
     )
-    check_output("replay", prompt, result)
+    record = check_output("replay", prompt, result)
+    record.update(check_routing(cfg, prompt, result))
+    print("PASS replay metadata")
+    return record
+
+
+def check_routing(cfg, prompt, result):
+    import numpy as np
+
     rows = len(prompt) + OUTPUT_TOKENS - 1
 
     def decode(key, layers, width):
@@ -97,13 +104,12 @@ def check_replay(args):
     visible = (np.arange(rows) + 1)[:, None] // 4
     if (ids < -1).any() or (ids >= visible[:, :, None]).any():
         raise ValueError("Noncausal or invalid C4 index")
-    # Every completed group fits in Top-K for this prompt.
-    ordered = np.sort(np.where(ids == -1, cfg["index_topk"], ids), axis=-1)
-    expected = np.arange(cfg["index_topk"])
-    if not (
-        ordered == np.where(expected < visible[:, :, None], expected, cfg["index_topk"])
-    ).all():
-        raise ValueError("Duplicate or missing C4 group")
+    ordered = np.sort(np.where(ids == -1, rows, ids), axis=-1)
+    valid = ordered < rows
+    if not (valid.sum(axis=-1) == np.minimum(visible, cfg["index_topk"])).all():
+        raise ValueError("Missing C4 group")
+    if ((np.diff(ordered, axis=-1) == 0) & valid[:, :, 1:]).any():
+        raise ValueError("Duplicate C4 group")
     experts = decode(
         "routed_experts", cfg["num_hidden_layers"], cfg["num_experts_per_tok"]
     )
@@ -117,7 +123,76 @@ def check_replay(args):
         raise ValueError("Invalid routed expert ID")
     if (np.diff(np.sort(routes, axis=-1), axis=-1) == 0).any():
         raise ValueError("Duplicate routed expert ID")
-    print(f"PASS replay, indexer {ids.shape}, routed experts {routes.shape}")
+    # Compare ordered IDs as well as logits. Keep the reference file small.
+    return {
+        "indexer_topk_sha256": hashlib.sha256(ids.tobytes()).hexdigest(),
+        "routed_experts_sha256": hashlib.sha256(routes.tobytes()).hexdigest(),
+    }
+
+
+def graph_requests(args):
+    """Exercise a padded DP8 prefill and C4 selection beyond the first 512 groups."""
+    cfg = json.loads(args.replay_config.read_text())
+    rng = random.Random(952)
+    records = {}
+    for label, lengths in (("dp8", range(121, 129)), ("long", [2051])):
+        prompts = [rng.choices(range(1024, 50000), k=n) for n in lengths]
+        print(f"Requesting {label} with routing metadata", flush=True)
+        results = request_json(
+            args,
+            "/generate",
+            {
+                "input_ids": prompts if len(prompts) > 1 else prompts[0],
+                "sampling_params": {
+                    "temperature": 0,
+                    "max_new_tokens": OUTPUT_TOKENS,
+                    "ignore_eos": True,
+                },
+                "return_logprob": True,
+                "logprob_start_len": -1,
+                "return_indexer_topk": True,
+                "return_routed_experts": True,
+            },
+        )
+        if len(prompts) == 1:
+            results = [results]
+        for i, (prompt, result) in enumerate(zip(prompts, results, strict=True)):
+            key = f"{label}[{i}]"
+            records[key] = check_output(key, prompt, result)
+            records[key].update(check_routing(cfg, prompt, result))
+    return records
+
+
+def check_graph_log(log, offset, mode):
+    # Inspect only new scheduler lines emitted while these requests ran.
+    # A successful capture alone does not establish that a batch used it.
+    expect = {
+        "eager": set(),
+        "decode": {"Decode"},
+        "prefill": {"Prefill"},
+        "both": {"Decode", "Prefill"},
+    }[mode]
+    seen = set()
+    hits = set()
+    with log.open("rb") as stream:
+        stream.seek(offset)
+        for _ in range(10):
+            for line in stream:
+                if b"npu graph:" not in line:
+                    continue
+                for phase in ("Decode", "Prefill"):
+                    if f"{phase} batch".encode() in line:
+                        seen.add(phase)
+                        if b"npu graph: True" in line:
+                            hits.add(phase)
+            if len(seen) == 2 and expect <= hits:
+                break
+            time.sleep(0.2)
+    if len(seen) != 2 or hits != expect:
+        raise ValueError(
+            f"Graph coverage mismatch for {mode}, logged phases={sorted(seen)}, graph hits={sorted(hits)}"
+        )
+    print(f"PASS scheduler graph hits {sorted(hits)}")
 
 
 def run(args):
@@ -186,6 +261,9 @@ def compare(records, reference, atol):
             raise ValueError(
                 f"{label} expected IDs {expected['output_ids']}, got {actual['output_ids']}"
             )
+        for key in ("indexer_topk_sha256", "routed_experts_sha256"):
+            if actual.get(key) != expected.get(key):
+                raise ValueError(f"{label} {key} differs from reference")
         pairs = zip(actual["logprobs"], expected["logprobs"], strict=True)
         for i, (got, want) in enumerate(pairs):
             if not math.isclose(got, want, rel_tol=0, abs_tol=atol):
@@ -210,6 +288,10 @@ def main():
         type=int,
         help="Match the server's chunk size. By default read /server_info.",
     )
+    parser.add_argument("--graph-mode", choices=("eager", "decode", "prefill", "both"))
+    parser.add_argument(
+        "--server-log", type=Path, help="Local log of the isolated A5 server"
+    )
     refs = parser.add_mutually_exclusive_group()
     refs.add_argument("--write-reference", type=Path)
     refs.add_argument("--reference", type=Path)
@@ -224,9 +306,20 @@ def main():
         parser.error("--atol must be finite and non-negative")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be finite and positive")
-    records = run(args)
+    if args.graph_mode:
+        if not args.server_log or not args.replay_config:
+            parser.error("--graph-mode needs --server-log and --replay-config")
+        offset = args.server_log.stat().st_size
+        # Send the balanced batch before any other traffic shifts round robin.
+        records = graph_requests(args)
+        check_graph_log(args.server_log, offset, args.graph_mode)
+    else:
+        records = {}
+    records.update(run(args))
     if args.replay_config:
-        check_replay(args)
+        replay = check_replay(args)
+        if args.graph_mode:
+            records["replay"] = replay
     if args.reference:
         compare(records, json.loads(args.reference.read_text()), args.atol)
     if args.write_reference:
